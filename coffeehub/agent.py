@@ -571,6 +571,7 @@ def _notify_next_for_case(db, case_id: int) -> bool:
          WHERE g.case_id = ?
          ORDER BY g.seq
     """, (case_id,)).fetchall()
+    joint_single = json.loads(case["ranking_profile_json"] or "{}").get("joint_single", False)
     for gap in gaps:
         if gap["status"] == "FILLED":
             continue
@@ -585,6 +586,16 @@ def _notify_next_for_case(db, case_id: int) -> bool:
              ORDER BY o.rank_no
         """, (gap["gap_id"],)).fetchall()
         for option in options:
+            if joint_single and one(db, """
+                SELECT 1 FROM candidate_option o JOIN coverage_gap g USING (gap_id)
+                 WHERE g.case_id = ? AND o.employee_id = ? AND o.status = 'DECLINED'
+            """, (case_id, option["employee_id"])):
+                continue
+            if joint_single and any(
+                _candidate_state(db, other["gap_id"], option["employee_id"])[0] != "ELIGIBLE"
+                for other in gaps if other["status"] != "FILLED"
+            ):
+                continue
             reserving_case = _reserving_case(db, option["employee_id"], gap["shift_id"], case_id)
             if reserving_case is not None:
                 if reserving_case > case_id:
@@ -1071,7 +1082,22 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                                                                     gaps[0]["window_end_at"])
             other_case = one(db, """SELECT 1 FROM coverage_gap WHERE shift_id = ? AND case_id <> ?
                                       AND status = 'NEGOTIATING'""", (shift["shift_id"], case_id))
+            joint_single = (
+                len(gaps) == 2
+                and {g["role_label"] for g in gaps} == {"持证资深咖啡师", "咖啡师"}
+                and all(g["gap_count"] == 1 and relay.applicable(g["window_start_at"], g["window_end_at"])
+                        for g in gaps)
+            )
+            if joint_single:
+                db.execute("""
+                    UPDATE replacement_case
+                       SET ranking_profile_json = json_set(ranking_profile_json, '$.joint_single', 1)
+                     WHERE case_id = ?
+                """, (case_id,))
             if other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
+                _notify_next_for_case(db, case_id)
+                pending = _pending_for_case(db, case_id)
+            elif joint_single:
                 _notify_next_for_case(db, case_id)
                 pending = _pending_for_case(db, case_id)
             elif supports_slots:
@@ -1202,6 +1228,14 @@ def reply_to_candidate(case_id: int, option_id: int, reply: str,
 
             shift_id = gap["shift_id"]
             eligibility, rule_code, reason = _candidate_state(db, gap["gap_id"], option["employee_id"])
+            if (case.get("ranking_profile") or {}).get("joint_single"):
+                for other in case["gaps"]:
+                    if other["status"] == "FILLED":
+                        continue
+                    check = _candidate_state(db, other["gap_id"], option["employee_id"])
+                    if check[0] != "ELIGIBLE":
+                        eligibility, rule_code, reason = check
+                        break
             if eligibility != "ELIGIBLE" or _reserved_elsewhere(db, option["employee_id"],
                                                                 shift_id, case_id):
                 db.execute("""

@@ -134,3 +134,13 @@ def _case(case_id: int):
         return repo.case_detail(conn, case_id)
     finally:
         conn.close()
+
+
+def test_senior_leave_uses_qualified_candidate_for_both_coverage_rules():
+    _reset()
+    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP001")
+    assert case["pending"]["employee_id"] == "EMP009"
+    assert len(case["gaps"]) == 2
+    case = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
+    assert case["status"] == "RESOLVED"
+    assert all(gap["status"] == "FILLED" for gap in case["gaps"])
