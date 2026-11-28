@@ -51,11 +51,13 @@ def shifts_context(db) -> list[dict[str, Any]]:
                t.template_name AS name,
                strftime('%H:%M', s.start_at, '+8 hours') AS start_local,
                strftime('%H:%M', s.end_at,   '+8 hours') AS end_local
-          FROM shift s JOIN shift_template t
+          FROM shift s
+          JOIN shift_template t
             ON t.store_id = s.store_id AND t.template_code = s.template_code
-         WHERE s.store_id = ? AND s.business_date = ?
-         ORDER BY s.start_at
-    """, (config.DEMO_STORE_ID, config.DEMO_BUSINESS_DATE))
+          JOIN schedule_period sp ON sp.period_id = s.period_id
+         WHERE s.store_id = ? AND sp.week_start = ?
+         ORDER BY s.business_date, s.start_at
+    """, (config.DEMO_STORE_ID, config.DEMO_WEEK_START))
     return dict_rows(rows)
 
 

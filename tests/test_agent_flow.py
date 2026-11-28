@@ -136,3 +136,26 @@ def _case(case_id: int):
         conn.close()
 
 
+def test_explicit_weekday_overrides_tomorrow_default():
+    """消息里明确写了“周二”，不能被 LLM/默认推断成周六。"""
+    _reset()
+    case = agent.start_leave_event(
+        "店长，我明早有课，周二早班（7点到11点）来不了了，能请个假吗？",
+        "EMP002",
+    )
+    assert case["business_date"] == "2026-11-24"
+    assert case["event_type"] == "LEAVE_REQUEST"
+    # 周六的排班不应被这次周二事件改动
+    conn = db.connect()
+    try:
+        saturday_leaves = conn.execute("""
+            SELECT COUNT(*) AS c FROM leave_request
+             WHERE start_at < '2026-11-28T00:00:00Z'
+               AND end_at > '2026-11-28T00:00:00Z'
+        """).fetchone()["c"]
+        assert saturday_leaves == 0
+    finally:
+        conn.close()
+
+
+

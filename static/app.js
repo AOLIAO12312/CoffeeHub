@@ -133,7 +133,9 @@
   function renderKpis(data) {
     const cost = data.cost || {};
     const budget = data.budget || {};
-    const gapTotal = (data.shifts || []).reduce((n, s) => n + Number(s.gap_count || 0), 0);
+    const selectedDate = state.selectedDate || data.business_date;
+    const selectedShifts = (data.shifts_by_date && data.shifts_by_date[selectedDate]) || data.shifts || [];
+    const gapTotal = selectedShifts.reduce((n, s) => n + Number(s.gap_count || 0), 0);
     const latestChange = data.latest_change;
     const openCases = Number(data.open_case_count || 0);
     const budgetPct = Number(budget.used_pct || 0);
@@ -141,7 +143,7 @@
       { label: "本周已排工时", value: hours(cost.total_minutes), sub: `${Number(cost.total_minutes || 0)} 分钟`, cls: "" },
       { label: "本周人力成本", value: money(cost.total_cost_cents), sub: `预算 ${money(budget.cents)}`, cls: budgetPct > 100 ? "warn" : "good" },
       { label: "预算使用率", value: pct(budgetPct), sub: `剩余 ${money(budget.remaining_cents)}`, cls: budgetPct > 95 ? "warn" : "", bar: budgetPct },
-      { label: "周六高峰缺口", value: `${gapTotal} 人`, sub: gapTotal ? "需要智能体补位" : "岗位配置满足", cls: gapTotal ? "warn" : "good" },
+      { label: "当前日期缺口", value: `${gapTotal} 人`, sub: `${dateLabel(selectedDate)} · ${gapTotal ? "需要补位" : "配置达标"}`, cls: gapTotal ? "warn" : "good" },
       { label: "待处理事件", value: `${openCases}`, sub: openCases ? "有案件等待回复/审批" : "当前无待办", cls: openCases ? "warn" : "" },
       { label: "最近一次调整", value: latestChange ? (Number(latestChange.cost_delta_cents) >= 0 ? `+${money(latestChange.cost_delta_cents)}` : money(latestChange.cost_delta_cents)) : "—", sub: latestChange ? "周成本变化" : "尚无变更", cls: latestChange && latestChange.cost_delta_cents > 0 ? "warn" : "good" },
     ];

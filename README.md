@@ -64,6 +64,8 @@ Linux/macOS 使用 `source .venv/bin/activate` 或 `.venv/bin/python`。
 3. 在待回复卡片选择「模拟：同意顶班」或「模拟：拒绝」（可带拒绝原因）；
 4. 同意后自动生成《排班变更单》，展示前后成本、工时、调整依据与规则校验；拒绝则自动顺延。
 
+日期解析支持“周二 / 星期三 / 11月24日 / 明天 / 明早”等表达；**消息里明确写出的周几/日期优先于“明天”**，不会一律落到周六。例如“周二早班”会落到 2026-11-24，若该班次仍有富余人力，则只记录请假、不做无效调班。
+
 ![场景一变更单](docs/screenshots/scenario1-change-order.png)
 ![场景三应急预案](docs/screenshots/scenario3-emergency-plan.png)
 

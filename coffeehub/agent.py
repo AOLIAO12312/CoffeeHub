@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,63 @@ def _weekly_load(db, employee_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 # 事件解析（LLM 优先，规则兜底）
 # ---------------------------------------------------------------------------
+_WEEKDAY_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
+
+
+def _context_dates(context: dict[str, Any]) -> list[str]:
+    return sorted({s["business_date"] for s in context["shifts"]})
+
+
+def _weekday_cn(date_text: str) -> str:
+    names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    return names[datetime.strptime(date_text, "%Y-%m-%d").isoweekday() - 1]
+
+
+def _infer_template(text: str) -> str | None:
+    if any(k in text for k in ("中午", "午间", "午餐")):
+        return "MIDDAY"
+    if any(k in text for k in ("晚班", "晚高峰", "晚上", "傍晚")):
+        return "EVENING"
+    if any(k in text for k in ("闭店", "打烊")):
+        return "CLOSE"
+    if any(k in text for k in ("早班", "早上", "早高峰", "明早")):
+        return "MORNING"
+    return None
+
+
+def _extract_explicit_date(text: str, context: dict[str, Any]) -> str | None:
+    """从消息中优先提取明确日期/周几；明确周几优先于“明天/明早”。"""
+    dates = _context_dates(context)
+
+    match = re.search(r"(20\d{2}-\d{2}-\d{2})", text)
+    if match and match.group(1) in dates:
+        return match.group(1)
+
+    match = re.search(r"(\d{1,2})月(\d{1,2})[日号]?", text)
+    if match and dates:
+        month, day = int(match.group(1)), int(match.group(2))
+        year = int(dates[0][:4])
+        candidate = f"{year:04d}-{month:02d}-{day:02d}"
+        if candidate in dates:
+            return candidate
+
+    match = re.search(r"(?:周|星期)([一二三四五六日天])", text)
+    if match:
+        target_weekday = _WEEKDAY_NUM[match.group(1)]
+        for date_text in dates:
+            if datetime.strptime(date_text, "%Y-%m-%d").isoweekday() == target_weekday:
+                return date_text
+
+    event_date = datetime.strptime(config.utc_to_local_date(config.DEMO_EVENT_TIME), "%Y-%m-%d")
+    offsets = (("后天", 2), ("明天", 1), ("明日", 1), ("明早", 1), ("今天", 0), ("今日", 0), ("今晚", 0))
+    for keyword, offset in offsets:
+        if keyword in text:
+            candidate = (event_date + timedelta(days=offset)).strftime("%Y-%m-%d")
+            if candidate in dates:
+                return candidate
+    return None
+
+
 def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dict[str, Any]:
     text = text or ""
     employees = context["employees"]
@@ -154,22 +212,21 @@ def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dic
     if not employee_id:
         # 演示场景默认给一个符合“明早有课”的员工
         employee_id = "EMP002"
-    template = "MORNING"
-    if any(k in text for k in ("中午", "午间", "午餐")):
-        template = "MIDDAY"
-    elif any(k in text for k in ("晚班", "晚高峰", "晚上", "傍晚")):
-        template = "EVENING"
-    elif any(k in text for k in ("闭店", "打烊")):
-        template = "CLOSE"
-    elif any(k in text for k in ("早班", "早上", "早高峰")):
-        template = "MORNING"
-    shift = next((s for s in context["shifts"] if s["template_code"] == template),
-                 context["shifts"][0])
+    business_date = _extract_explicit_date(text, context) or config.DEMO_BUSINESS_DATE
+    template = _infer_template(text) or "MORNING"
+    shift = next(
+        (s for s in context["shifts"]
+         if s["business_date"] == business_date and s["template_code"] == template),
+        None,
+    ) or next(
+        (s for s in context["shifts"] if s["business_date"] == business_date),
+        context["shifts"][0],
+    )
     leave_type = "SICK" if "病" in text else "PERSONAL"
     confidence = 0.55 if hint else 0.45
     return {
         "employee_id": employee_id,
-        "business_date": config.DEMO_BUSINESS_DATE,
+        "business_date": shift["business_date"],
         "template_code": shift["template_code"],
         "start_local": shift["start_local"],
         "end_local": shift["end_local"],
@@ -180,18 +237,46 @@ def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dic
 
 
 def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
-                     hint: str | None) -> dict[str, Any]:
+                     hint: str | None, text: str = "") -> dict[str, Any]:
     employees = {e["employee_id"]: e for e in context["employees"]}
+    dates = _context_dates(context)
     employee_id = data.get("employee_id") or hint
     if employee_id not in employees:
         employee_id = hint if hint in employees else None
     if not employee_id:
         raise AgentError("没有识别出请假员工，请在消息中写明员工编号/姓名")
-    business_date = data.get("business_date") or config.DEMO_BUSINESS_DATE
-    if business_date != config.DEMO_BUSINESS_DATE:
+
+    # 明确写出的周几/日期优先于 LLM 和“明天”的默认推断
+    explicit_date = _extract_explicit_date(text, context)
+    llm_date = data.get("business_date")
+    if explicit_date:
+        business_date = explicit_date
+    elif llm_date in dates:
+        business_date = llm_date
+    elif config.DEMO_BUSINESS_DATE in dates:
         business_date = config.DEMO_BUSINESS_DATE
-    template = data.get("template_code") or "MORNING"
-    shift = next((s for s in context["shifts"] if s["template_code"] == template), None)
+    elif dates:
+        business_date = dates[0]
+    else:
+        raise AgentError("当前没有可用班次")
+
+    text_template = _infer_template(text)
+    template = text_template or data.get("template_code") or "MORNING"
+    shift = next(
+        (s for s in context["shifts"]
+         if s["business_date"] == business_date and s["template_code"] == template),
+        None,
+    )
+    if not shift:
+        # LLM 的班次识别可能不准，用消息关键词再兜底一次
+        alt = _infer_template(text)
+        if alt:
+            template = alt
+            shift = next(
+                (s for s in context["shifts"]
+                 if s["business_date"] == business_date and s["template_code"] == template),
+                None,
+            )
     if not shift:
         raise AgentError(f"没有找到 {business_date} 的 {template} 班次")
 
@@ -852,7 +937,7 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             parse_error = str(exc)
             raw_parse = _fallback_parse(text, context, employee_hint)
             parse_meta = {"source": "fallback", "model": None, "error": parse_error}
-        parsed = _normalize_parse(raw_parse, context, employee_hint)
+        parsed = _normalize_parse(raw_parse, context, employee_hint, text)
         shift = parsed["shift"]
         correlation = _correlation()
         started = _now()
@@ -1138,7 +1223,9 @@ def start_extreme_scenario() -> dict[str, Any]:
     try:
         context = repo.build_llm_context(db)
         store = context["store"]
-        shift = next(s for s in context["shifts"] if s["template_code"] == "MORNING")
+        shift = next(s for s in context["shifts"]
+                     if s["template_code"] == "MORNING"
+                     and s["business_date"] == config.DEMO_BUSINESS_DATE)
         correlation = _correlation()
         started = _now()
         weights = _weights(db)
