@@ -37,9 +37,9 @@ def init_db(reset: bool = True) -> None:
     try:
         if initialize:
             db.executescript(config.SCHEMA_PATH.read_text(encoding="utf-8"))
-        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 2:
             coverage = config.SCHEMA_PATH.with_name("coverage_view.sql").read_text(encoding="utf-8")
-            db.executescript(f"BEGIN IMMEDIATE;\n{coverage}\nPRAGMA user_version = 1;\nCOMMIT;")
+            db.executescript(f"BEGIN IMMEDIATE;\n{coverage}\nPRAGMA user_version = 2;\nCOMMIT;")
         if initialize:
             db.executescript(config.SEED_PATH.read_text(encoding="utf-8"))
     finally:

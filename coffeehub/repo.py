@@ -91,18 +91,18 @@ def _build_day_shifts(db, store_id: str, business_date: str) -> list[dict[str, A
         shift = dict(shift_row)
         assignments = all_rows(db, """
             SELECT a.assignment_id, a.employee_id, e.name, e.employment_type,
-                   a.planned_start_at, a.planned_end_at, a.planned_minutes,
+                   a.segment_start AS planned_start_at, a.segment_end AS planned_end_at,
+                   CASE WHEN a.segment_start = a.planned_start_at AND a.segment_end = a.planned_end_at
+                        THEN a.planned_minutes
+                        ELSE CAST(ROUND((julianday(a.segment_end) - julianday(a.segment_start)) * 1440) AS INTEGER)
+                   END AS planned_minutes,
                    a.hourly_rate_cents_snapshot, a.status, a.source,
-                   EXISTS (SELECT 1 FROM leave_request lr
-                            WHERE lr.employee_id = a.employee_id
-                              AND lr.status = 'APPROVED'
-                              AND a.planned_start_at < lr.end_at
-                              AND a.planned_end_at > lr.start_at) AS on_leave,
-                   strftime('%H:%M', a.planned_start_at, '+8 hours') AS start_local,
-                   strftime('%H:%M', a.planned_end_at,   '+8 hours') AS end_local
-              FROM assignment a JOIN employee e ON e.employee_id = a.employee_id
-             WHERE a.shift_id = ? AND a.status IN ('PLANNED','CONFIRMED')
-             ORDER BY a.assignment_id
+                   a.on_leave,
+                   strftime('%H:%M', a.segment_start, '+8 hours') AS start_local,
+                   strftime('%H:%M', a.segment_end,   '+8 hours') AS end_local
+              FROM v_assignment_presence a JOIN employee e ON e.employee_id = a.employee_id
+             WHERE a.shift_id = ?
+             ORDER BY a.assignment_id, a.segment_start
         """, (shift["shift_id"],))
         requirements = all_rows(db, """
             SELECT requirement_id, role_label, skill_code, min_count, covered_count, gap_count
@@ -110,6 +110,12 @@ def _build_day_shifts(db, store_id: str, business_date: str) -> list[dict[str, A
              WHERE shift_id = ?
              ORDER BY requirement_id
         """, (shift["shift_id"],))
+        shift["gap_segments"] = [dict(row) for row in all_rows(db, """
+            SELECT role_label, segment_start, segment_end, gap_count
+              FROM v_requirement_coverage_segments
+             WHERE shift_id = ? AND gap_count > 0
+             ORDER BY segment_start, requirement_id
+        """, (shift["shift_id"],))]
         shift["assignments"] = dict_rows(assignments)
         shift["requirements"] = dict_rows(requirements)
         shift["gap_count"] = sum(int(r["gap_count"] or 0) for r in requirements)

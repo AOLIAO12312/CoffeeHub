@@ -1,7 +1,32 @@
 DROP VIEW IF EXISTS v_shift_requirement_coverage;
+DROP VIEW IF EXISTS v_requirement_coverage_segments;
+DROP VIEW IF EXISTS v_assignment_presence;
+
+CREATE VIEW v_assignment_presence AS
+WITH active AS (
+    SELECT * FROM assignment WHERE status IN ('PLANNED', 'CONFIRMED')
+), boundaries AS (
+    SELECT assignment_id, planned_start_at AS at FROM active
+    UNION SELECT assignment_id, planned_end_at FROM active
+    UNION SELECT a.assignment_id, l.start_at
+      FROM active a JOIN leave_request l USING (employee_id)
+     WHERE l.status = 'APPROVED' AND l.start_at > a.planned_start_at AND l.start_at < a.planned_end_at
+    UNION SELECT a.assignment_id, l.end_at
+      FROM active a JOIN leave_request l USING (employee_id)
+     WHERE l.status = 'APPROVED' AND l.end_at > a.planned_start_at AND l.end_at < a.planned_end_at
+), segments AS (
+    SELECT assignment_id, at AS segment_start,
+           LEAD(at) OVER (PARTITION BY assignment_id ORDER BY at) AS segment_end
+      FROM boundaries
+)
+SELECT a.*, s.segment_start, s.segment_end, EXISTS (
+    SELECT 1 FROM leave_request l WHERE l.employee_id = a.employee_id AND l.status = 'APPROVED'
+      AND l.start_at < s.segment_end AND l.end_at > s.segment_start
+) AS on_leave
+FROM active a JOIN segments s USING (assignment_id) WHERE s.segment_end IS NOT NULL;
 
 -- Evaluate coverage wherever the staffing can change, including a handoff between two replacements.
-CREATE VIEW v_shift_requirement_coverage AS
+CREATE VIEW v_requirement_coverage_segments AS
 WITH requirements AS (
     SELECT r.*, s.store_id, s.business_date, s.traffic_level,
            s.start_at AS shift_start_at, s.end_at AS shift_end_at,
@@ -9,11 +34,11 @@ WITH requirements AS (
            MIN(s.end_at, COALESCE(r.window_end_at, s.end_at)) AS coverage_end_at
       FROM shift_requirement r JOIN shift s ON s.shift_id = r.shift_id
 ), qualified AS (
-    SELECT r.requirement_id, a.employee_id, a.planned_start_at AS start_at, a.planned_end_at AS end_at
+    SELECT r.requirement_id, a.employee_id, a.segment_start AS start_at, a.segment_end AS end_at
       FROM requirements r
-      JOIN assignment a ON a.shift_id = r.shift_id AND a.status IN ('PLANNED', 'CONFIRMED')
+      JOIN v_assignment_presence a ON a.shift_id = r.shift_id AND a.on_leave = 0
       JOIN employee e ON e.employee_id = a.employee_id
-     WHERE a.planned_start_at < r.coverage_end_at AND a.planned_end_at > r.coverage_start_at
+     WHERE a.segment_start < r.coverage_end_at AND a.segment_end > r.coverage_start_at
        AND (r.employment_type IS NULL OR e.employment_type = r.employment_type)
        AND (r.skill_code IS NULL OR EXISTS (
            SELECT 1 FROM employee_skill es
@@ -22,11 +47,6 @@ WITH requirements AS (
               AND (r.require_certified = 0 OR (es.certified = 1
                    AND (es.cert_expires_on IS NULL OR es.cert_expires_on >= r.business_date)))
        ))
-       AND NOT EXISTS (
-           SELECT 1 FROM leave_request l
-            WHERE l.employee_id = a.employee_id AND l.status = 'APPROVED'
-              AND a.planned_start_at < l.end_at AND a.planned_end_at > l.start_at
-       )
 ), points AS (
     SELECT requirement_id, coverage_start_at AS at
       FROM requirements WHERE coverage_start_at < coverage_end_at
@@ -41,11 +61,16 @@ WITH requirements AS (
       FROM points p LEFT JOIN qualified q
         ON q.requirement_id = p.requirement_id AND q.start_at <= p.at AND p.at < q.end_at
      GROUP BY p.requirement_id, p.at
-), coverage AS (
-    SELECT requirement_id, MIN(headcount) AS covered_count FROM headcounts GROUP BY requirement_id
 )
 SELECT r.requirement_id, r.shift_id, r.store_id, r.business_date, r.shift_start_at, r.shift_end_at,
        r.traffic_level, r.role_label, r.skill_code, r.min_skill_level, r.require_certified,
-       r.employment_type, r.min_count, r.priority, c.covered_count,
-       MAX(0, r.min_count - c.covered_count) AS gap_count
-  FROM requirements r JOIN coverage c USING (requirement_id);
+       r.employment_type, r.min_count, r.priority, c.headcount AS covered_count,
+       MAX(0, r.min_count - c.headcount) AS gap_count, c.at AS segment_start,
+       LEAD(c.at, 1, r.coverage_end_at) OVER (PARTITION BY r.requirement_id ORDER BY c.at) AS segment_end
+  FROM requirements r JOIN headcounts c USING (requirement_id);
+
+CREATE VIEW v_shift_requirement_coverage AS
+SELECT requirement_id, shift_id, store_id, business_date, shift_start_at, shift_end_at,
+       traffic_level, role_label, skill_code, min_skill_level, require_certified, employment_type,
+       min_count, priority, MIN(covered_count) AS covered_count, MAX(gap_count) AS gap_count
+  FROM v_requirement_coverage_segments GROUP BY requirement_id;

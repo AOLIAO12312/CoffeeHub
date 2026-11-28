@@ -108,7 +108,7 @@ def test_coverage_counts_people_at_the_same_time_and_preserves_existing_db(seede
     db.init_db(reset=False)
     with closing(db.connect()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM assignment").fetchone()[0] == count
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
     case = agent.start_relay_demo()
     gap = case["gaps"][0]
@@ -134,3 +134,59 @@ def test_hour_grid_preserves_the_actual_start_time_and_rejects_short_remainders(
         ("2026-11-28T05:30:00Z", "2026-11-28T06:30:00Z"),
     )
     assert not relay.applicable("2026-11-28T04:00:00Z", "2026-11-28T05:30:00Z")
+
+
+@pytest.mark.parametrize("model_returns_full_shift", (False, True))
+def test_early_departure_only_replaces_the_final_hour(seeded, monkeypatch, model_returns_full_shift):
+    monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", 1)
+    if model_returns_full_shift:
+        monkeypatch.setattr(llm, "parse_leave", lambda *args: {
+            "data": {"employee_id": "EMP003", "template_code": "MIDDAY",
+                     "start_local": "07:00", "end_local": "11:00"},
+            "meta": {},
+        })
+    message = "店长，我明早有课，周六早班得早点走，能请个假吗？我10点左右想离开去11.多我约了医生"
+    with TestClient(app) as client:
+        response = client.post("/api/events", json={"text": message, "employee_id": "EMP002"})
+        assert response.status_code == 200, response.text
+    body = response.json()
+    case = body["case"]
+    gap = case["gaps"][0]
+    assert len(case["gaps"]) == 1
+    assert (gap["start_local"], gap["end_local"]) == ("10:00", "11:00")
+    assert gap["gap_minutes"] == 60
+    assert case["pending"]["coverage_minutes"] == 60
+    shift = next(s for s in body["state"]["shifts"] if s["shift_id"] == gap["shift_id"])
+    assert [(s["segment_start"], s["segment_end"]) for s in shift["gap_segments"]] == [
+        (gap["window_start_at"], gap["window_end_at"]),
+    ]
+    with closing(db.connect()) as conn:
+        rows = conn.execute("""
+            SELECT strftime('%H:%M', segment_start, '+8 hours'),
+                   strftime('%H:%M', segment_end, '+8 hours'), on_leave
+              FROM v_assignment_presence
+             WHERE shift_id = ? AND employee_id = 'EMP002'
+             ORDER BY segment_start
+        """, (gap["shift_id"],)).fetchall()
+        assert [tuple(row) for row in rows] == [("07:00", "10:00", 0), ("10:00", "11:00", 1)]
+
+    case = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
+    assert case["status"] == "RESOLVED"
+    assert case["gaps"][0]["status"] == "FILLED"
+    assert case["change"]["minutes_delta"] == 0
+    assert {item["action"]: item["minutes_delta"] for item in case["change"]["items"]} == {
+        "ADJUST": -60, "ADD": 60,
+    }
+    with closing(db.connect()) as conn:
+        minutes = conn.execute("""
+            SELECT planned_minutes FROM assignment
+             WHERE shift_id = ? AND employee_id = 'EMP002' AND status = 'CONFIRMED'
+        """, (gap["shift_id"],)).fetchall()
+        assert [row[0] for row in minutes] == [180]
+
+
+def test_early_departure_without_a_time_requires_clarification(seeded):
+    with pytest.raises(agent.AgentError, match="确认几点离开"):
+        agent.start_leave_event("店长，我周六早班想早点走，能请假吗？", "EMP002")
+    with closing(db.connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM leave_request").fetchone()[0] == 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -158,9 +159,6 @@ def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dic
             if emp["employee_id"] in text or emp["name"] in text:
                 employee_id = emp["employee_id"]
                 break
-    if not employee_id:
-        # 演示场景默认给一个符合“明早有课”的员工
-        employee_id = "EMP002"
     template = "MORNING"
     if any(k in text for k in ("中午", "午间", "午餐")):
         template = "MIDDAY"
@@ -187,9 +185,9 @@ def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dic
 
 
 def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
-                     hint: str | None) -> dict[str, Any]:
+                     hint: str | None, text: str = "") -> dict[str, Any]:
     employees = {e["employee_id"]: e for e in context["employees"]}
-    employee_id = data.get("employee_id") or hint
+    employee_id = hint or data.get("employee_id")
     if employee_id not in employees:
         employee_id = hint if hint in employees else None
     if not employee_id:
@@ -198,6 +196,8 @@ def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
     if business_date != config.DEMO_BUSINESS_DATE:
         business_date = config.DEMO_BUSINESS_DATE
     template = data.get("template_code") or "MORNING"
+    if re.search("早班|早高峰", text):
+        template = "MORNING"
     shift = next((s for s in context["shifts"] if s["template_code"] == template), None)
     if not shift:
         raise AgentError(f"没有找到 {business_date} 的 {template} 班次")
@@ -210,9 +210,20 @@ def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
 
     start_local = _hhmm(data.get("start_local"), shift["start_local"])
     end_local = _hhmm(data.get("end_local"), shift["end_local"])
-    # 只允许落在目标班次内，避免 LLM 编造时间
+    # A departure time is the start of the absence. Appointment times are not departure times.
+    departure = re.search(
+        r'(?<!\d)([01]?\d|2[0-3])\s*(?:[:：]([0-5]\d)|点\s*(半|[0-5]?\d分)?)[\s]*(?:左右)?'
+        r'(?:想|要|得|就|提前|先|需要|准备|想要){0,3}(?:离开|走|下班)',
+        text,
+    )
+    if departure:
+        hour, digits, minute = departure.groups()
+        minutes = int(digits or (30 if minute == "半" else (minute or "0").rstrip("分")))
+        start_local, end_local = f"{int(hour):02d}:{minutes:02d}", shift["end_local"]
+    elif re.search("早点走|早退|提前(?:走|离开|下班)", text):
+        raise AgentError("请确认几点离开，例如 10:00 离开。")
     if not (shift["start_local"] <= start_local < end_local <= shift["end_local"]):
-        start_local, end_local = shift["start_local"], shift["end_local"]
+        raise AgentError("请假时段超出所选班次，请确认班次和请假时间。")
     leave_type = str(data.get("leave_type") or "PERSONAL").upper()
     if leave_type not in {"SICK", "PERSONAL", "EMERGENCY", "ANNUAL", "OTHER"}:
         leave_type = "PERSONAL"
@@ -231,13 +242,23 @@ def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
     }
 
 
-def _detect_gaps(db, case_id: int, shift_id: int) -> list[dict[str, Any]]:
+def _detect_gaps(db, case_id: int, shift_id: int, start_at: str | None = None,
+                 end_at: str | None = None) -> list[dict[str, Any]]:
     rows = db.execute("""
-        SELECT requirement_id, role_label, gap_count, shift_start_at, shift_end_at
-          FROM v_shift_requirement_coverage
-         WHERE shift_id = ? AND gap_count > 0
+        SELECT requirement_id, role_label, MAX(gap_count) AS gap_count,
+               MIN(MAX(segment_start, COALESCE(:start, segment_start))) AS shift_start_at,
+               MAX(MIN(segment_end, COALESCE(:end, segment_end))) AS shift_end_at,
+               SUM(gap_count * CAST(ROUND((
+                   julianday(MIN(segment_end, COALESCE(:end, segment_end))) -
+                   julianday(MAX(segment_start, COALESCE(:start, segment_start)))
+               ) * 1440) AS INTEGER)) AS gap_minutes
+          FROM v_requirement_coverage_segments
+         WHERE shift_id = :shift AND gap_count > 0
+           AND segment_start < COALESCE(:end, segment_end)
+           AND segment_end > COALESCE(:start, segment_start)
+         GROUP BY requirement_id, role_label
          ORDER BY requirement_id
-    """, (shift_id,)).fetchall()
+    """, {"shift": shift_id, "start": start_at, "end": end_at}).fetchall()
     gaps = []
     for seq, row in enumerate(rows, start=1):
         start = row["shift_start_at"]
@@ -252,10 +273,10 @@ def _detect_gaps(db, case_id: int, shift_id: int) -> list[dict[str, Any]]:
                  window_start_at, window_end_at, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SEARCHING')
         """, (case_id, shift_id, row["requirement_id"], seq, row["gap_count"],
-              row["gap_count"] * duration, start, end)).lastrowid
+              row["gap_minutes"], start, end)).lastrowid
         gaps.append({"gap_id": gap_id, "requirement_id": row["requirement_id"],
                      "role_label": row["role_label"], "gap_count": row["gap_count"],
-                     "gap_minutes": row["gap_count"] * duration,
+                     "gap_minutes": row["gap_minutes"],
                      "window_minutes": duration,
                      "window_start_at": start, "window_end_at": end})
     return gaps
@@ -266,17 +287,22 @@ def _persist_options(db, gap: dict[str, Any], weights: dict[str, float]) -> list
     removed_cost = 0
     if eligible and gap["gap_count"] == 1:
         old = one(db, """
-            SELECT a.employee_id, a.planned_minutes
+            SELECT a.employee_id, a.planned_minutes,
+                   a.planned_start_at, a.planned_end_at, l.start_at, l.end_at
               FROM coverage_gap g
               JOIN replacement_case c ON c.case_id = g.case_id
               JOIN leave_request l ON l.leave_id = c.leave_id
               JOIN assignment a ON a.shift_id = g.shift_id AND a.employee_id = l.employee_id
              WHERE g.gap_id = ? AND a.status IN ('PLANNED', 'CONFIRMED')
+               AND a.planned_start_at < l.end_at AND a.planned_end_at > l.start_at
              LIMIT 1
         """, (gap["gap_id"],))
         if old and (load := _weekly_load(db, old["employee_id"])):
+            removed_minutes = min(old["planned_minutes"],
+                                  _minutes_between(max(old["planned_start_at"], old["start_at"]),
+                                                   min(old["planned_end_at"], old["end_at"])))
             removed_cost = rules.marginal_cost_from(
-                load["hourly_rate_cents"], load["assigned_minutes"], -old["planned_minutes"],
+                load["hourly_rate_cents"], load["assigned_minutes"], -removed_minutes,
                 load["weekly_regular_minutes"], load["overtime_multiplier"],
             )
     rows: list[dict[str, Any]] = []
@@ -476,11 +502,14 @@ def _notify_option(db, case_id: int, gap: dict, option: dict) -> dict:
 # ---------------------------------------------------------------------------
 def _coverage_for_gap(db, gap_id: int) -> dict[str, Any] | None:
     row = one(db, """
-        SELECT c.covered_count, c.min_count, c.gap_count
+        SELECT MIN(c.covered_count) AS covered_count, MAX(c.min_count) AS min_count,
+               MAX(c.gap_count) AS gap_count
           FROM coverage_gap g
-          JOIN v_shift_requirement_coverage c
+          JOIN v_requirement_coverage_segments c
             ON c.requirement_id = g.requirement_id AND c.shift_id = g.shift_id
+           AND c.segment_start < g.window_end_at AND c.segment_end > g.window_start_at
          WHERE g.gap_id = ?
+         GROUP BY g.gap_id
     """, (gap_id,))
     return dict(row) if row else None
 
@@ -792,15 +821,29 @@ def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
     """, (gap["shift_id"], leave["employee_id"]))
     employee_ids = {item["employee_id"] for item in options} | {leave["employee_id"]}
     employee_costs = {name: _employee_period_cost(db, period_id, name) for name in employee_ids}
+    retained = None
     if old:
-        db.execute("UPDATE assignment SET status = 'REPLACED', updated_at = ? WHERE assignment_id = ?",
-                   (_now(), old["assignment_id"]))
+        start, end = old["planned_start_at"], old["planned_end_at"]
+        before = start < leave["start_at"]
+        after = leave["end_at"] < end
+        if before or after:
+            if (before and after) or old["break_minutes"]:
+                raise AgentError("此请假需人工拆分原班次或核对休息时段")
+            start, end = (start, leave["start_at"]) if before else (leave["end_at"], end)
+            retained = {"planned_start_at": start, "planned_end_at": end,
+                        "planned_minutes": _minutes_between(start, end)}
+            db.execute("""UPDATE assignment SET planned_start_at = ?, planned_end_at = ?,
+                             planned_minutes = ?, updated_at = ? WHERE assignment_id = ?""",
+                       (start, end, retained["planned_minutes"], _now(), old["assignment_id"]))
+        else:
+            db.execute("UPDATE assignment SET status = 'REPLACED', updated_at = ? WHERE assignment_id = ?",
+                       (_now(), old["assignment_id"]))
 
     added = []
     for option in options:
         employee = one(db, "SELECT * FROM employee WHERE employee_id = ?", (option["employee_id"],))
         start, end = option["coverage_start_at"], option["coverage_end_at"]
-        breaks = 0 if split else shift["break_minutes"]
+        breaks = shift["break_minutes"] if not split and (start, end) == (shift["start_at"], shift["end_at"]) else 0
         minutes = _minutes_between(start, end) - breaks
         if not employee or minutes <= 0:
             raise AgentError("无效的补位员工或时段")
@@ -862,16 +905,17 @@ def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
         db.execute("""
             INSERT INTO change_item
                 (change_id, action, shift_id, employee_id, assignment_id,
-                 before_json, minutes_delta, cost_delta_cents, explanation)
-            VALUES (?, 'REMOVE', ?, ?, ?, ?, ?, ?, ?)
-        """, (change_id, gap["shift_id"], leave["employee_id"], old["assignment_id"],
+                 before_json, after_json, minutes_delta, cost_delta_cents, explanation)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (change_id, "ADJUST" if retained else "REMOVE", gap["shift_id"], leave["employee_id"], old["assignment_id"],
               json_text({"employee_id": leave["employee_id"],
                          "planned_start_at": old["planned_start_at"],
                          "planned_end_at": old["planned_end_at"],
                          "planned_minutes": old["planned_minutes"],
                          "hourly_rate_cents": old["hourly_rate_cents_snapshot"]}),
-              -old["planned_minutes"], deltas[leave["employee_id"]],
-              "原排班因已批准请假移除；按该员工周累计工时的边际成本冲减"))
+              json_text(retained) if retained else None,
+              (retained["planned_minutes"] if retained else 0) - old["planned_minutes"],
+              deltas[leave["employee_id"]], "仅扣除请假时段" if retained else "原排班因已批准请假移除"))
     for option, assignment_id, minutes, rate in added:
         name = option["employee_id"]
         db.execute("""
@@ -992,8 +1036,10 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             parse_error = str(exc)
             raw_parse = _fallback_parse(text, context, employee_hint)
             parse_meta = {"source": "fallback", "model": None, "error": parse_error}
-        parsed = _normalize_parse(raw_parse, context, employee_hint)
+        parsed = _normalize_parse(raw_parse, context, employee_hint, text)
         shift = parsed["shift"]
+        leave_start = config.local_to_utc(parsed["business_date"], parsed["start_local"])
+        leave_end = config.local_to_utc(parsed["business_date"], parsed["end_local"])
         correlation = _correlation()
         started = _now()
         idem = _idem(parsed["employee_id"], parsed["business_date"], parsed["template_code"],
@@ -1018,8 +1064,7 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                      reason_text, status, approved_by, approved_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?)
             """, (event_id, parsed["employee_id"], store["store_id"], parsed["leave_type"],
-                  config.local_to_utc(parsed["business_date"], parsed["start_local"]),
-                  config.local_to_utc(parsed["business_date"], parsed["end_local"]),
+                  leave_start, leave_end,
                   parsed["reason"], MANAGER_ID, config.DEMO_EVENT_TIME)).lastrowid
             case_id = db.execute("""
                 INSERT INTO replacement_case
@@ -1030,7 +1075,7 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                   json_text(_weights(db)),
                   f"{parsed['employee_name']} 请假，正在扫描{parsed['shift_name']}班次缺口",
                   started, correlation)).lastrowid
-            gaps = _detect_gaps(db, case_id, shift["shift_id"])
+            gaps = _detect_gaps(db, case_id, shift["shift_id"], leave_start, leave_end)
             requirement_count = one(
                 db, "SELECT COUNT(*) AS c FROM shift_requirement WHERE shift_id = ?",
                 (shift["shift_id"],))["c"]
@@ -1078,6 +1123,14 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
 
             pending = None
             single_replacement = len(gaps) == 1 and gaps[0]["gap_count"] == 1
+            manual_trim = one(db, """
+                SELECT 1 FROM assignment
+                 WHERE shift_id = ? AND employee_id = ? AND status IN ('PLANNED','CONFIRMED')
+                   AND planned_start_at < ? AND planned_end_at > ?
+                   AND ((planned_start_at < ? AND planned_end_at > ?)
+                     OR (break_minutes > 0 AND (planned_start_at < ? OR planned_end_at > ?)))
+            """, (shift["shift_id"], parsed["employee_id"], leave_end, leave_start,
+                  leave_start, leave_end, leave_start, leave_end))
             supports_slots = single_replacement and relay.applicable(gaps[0]["window_start_at"],
                                                                     gaps[0]["window_end_at"])
             other_case = one(db, """SELECT 1 FROM coverage_gap WHERE shift_id = ? AND case_id <> ?
@@ -1088,13 +1141,16 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                 and all(g["gap_count"] == 1 and relay.applicable(g["window_start_at"], g["window_end_at"])
                         for g in gaps)
             )
-            if joint_single:
+            complex_coverage = any(g["gap_minutes"] != g["window_minutes"] * g["gap_count"] for g in gaps)
+            if joint_single and not manual_trim and not complex_coverage:
                 db.execute("""
                     UPDATE replacement_case
                        SET ranking_profile_json = json_set(ranking_profile_json, '$.joint_single', 1)
                      WHERE case_id = ?
                 """, (case_id,))
-            if other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
+            if manual_trim or complex_coverage:
+                pass
+            elif other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
                 _notify_next_for_case(db, case_id)
                 pending = _pending_for_case(db, case_id)
             elif joint_single:
@@ -1106,7 +1162,11 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                 pending = _pending_for_case(db, case_id) or _offer_relay(db, case_id, gap)
 
             escalation_reason = "本地未找到合规补位方案，转店长审批"
-            if not single_replacement:
+            if manual_trim:
+                escalation_reason = "请假涉及班中拆分或休息时段，转店长核对"
+            elif complex_coverage:
+                escalation_reason = "缺口人数随时段变化，转店长协调"
+            elif not single_replacement:
                 escalation_reason = "班次需协调多项缺口，转店长审批"
             elif not supports_slots:
                 escalation_reason = "缺口时长不满足小时粒度或最短连续补位要求，转店长审批"

@@ -198,11 +198,20 @@
       }));
       for (let start = Date.parse(shift.start_at); start < shiftEnd; start += 3600000) {
         const end = Math.min(start + 3600000, shiftEnd);
+        const shortages = (shift.gap_segments || []).filter(
+          (g) => Date.parse(g.segment_start) < end && Date.parse(g.segment_end) > start
+        );
         const staff = assignments.filter(({from, to}) => from < end && to > start)
           .map(({entry, from, to}) => renderStaff(entry, Math.max(from, start), Math.min(to, end), start, end))
           .join("");
+        const gapLabels = shortages.map((g) => {
+          const from = Math.max(start, Date.parse(g.segment_start));
+          const to = Math.min(end, Date.parse(g.segment_end));
+          const time = from === start && to === end ? "" : ` · ${shiftClock(from)}–${shiftClock(to)}`;
+          return `<span class="req gap">${esc(g.role_label)} 缺${esc(g.gap_count)}人${time}</span>`;
+        }).join("");
         slots.push(`<div class="shift-hour"><span class="time">${shiftClock(start)}–${shiftClock(end)}</span>
-          <div class="staff-chips">${staff || '<span class="muted tiny">暂无排班</span>'}</div></div>`);
+          <div class="staff-chips">${staff || '<span class="muted tiny">暂无排班</span>'}${gapLabels}</div></div>`);
       }
       const gap = Number(shift.gap_count || 0);
       const hasRequirements = (shift.requirements || []).length > 0;
