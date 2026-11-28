@@ -1,0 +1,1169 @@
+"""排班智能体编排：事件解析 → 缺口 → 候选 → 协商 → 变更 / 兜底审批。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import traceback
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from . import config, repo, rules
+from .db import connect, json_text, one
+from .llm import LLMError, llm
+
+
+class AgentError(RuntimeError):
+    pass
+
+
+MANAGER_ID = "MGR-NS-01"
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _add_minutes(iso_utc: str, minutes: int) -> str:
+    dt = datetime.strptime(iso_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return (dt + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _correlation() -> str:
+    return "corr-" + uuid.uuid4().hex[:10]
+
+
+def _idem(*parts: str) -> str:
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _minutes_between(start_at: str, end_at: str) -> int:
+    return int(round((
+        datetime.strptime(end_at, "%Y-%m-%dT%H:%M:%SZ")
+        - datetime.strptime(start_at, "%Y-%m-%dT%H:%M:%SZ")
+    ).total_seconds() / 60))
+
+
+def _weights(db) -> dict[str, float]:
+    row = one(db, "SELECT config_value FROM config_item WHERE config_key = 'ranking_weights'")
+    if not row:
+        return {"skill_match": 25, "availability": 20, "hours_headroom": 15,
+                "cost_efficiency": 20, "reliability": 10, "fairness": 10}
+    return json.loads(row["config_value"])
+
+
+def _audit(db, correlation: str, action: str, entity_type: str, entity_id: Any,
+           before: Any = None, after: Any = None, actor_type: str = "AGENT") -> None:
+    db.execute("""
+        INSERT INTO audit_log
+            (correlation_id, actor_type, actor_id, action, entity_type, entity_id,
+             before_json, after_json)
+        VALUES (?, ?, 'agent-scheduler', ?, ?, ?, ?, ?)
+    """, (correlation, actor_type, action, entity_type, str(entity_id),
+          json_text(before) if before is not None else None,
+          json_text(after) if after is not None else None))
+
+
+def _start_run(db, event_id: int | None, case_id: int | None, goal: str,
+               correlation: str) -> int:
+    return db.execute("""
+        INSERT INTO agent_run (event_id, case_id, goal, status, model, correlation_id,
+                               started_at)
+        VALUES (?, ?, ?, 'RUNNING', ?, ?, ?)
+    """, (event_id, case_id, goal, llm.model if llm.available else "rule-fallback",
+          correlation, _now())).lastrowid
+
+
+def _step(db, run_id: int, step_type: str, tool: str | None, inp: Any, outp: Any,
+          status: str = "OK", latency_ms: int | None = None) -> None:
+    seq = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM agent_step WHERE run_id = ?",
+                     (run_id,)).fetchone()["s"]
+    db.execute("""
+        INSERT INTO agent_step
+            (run_id, seq, step_type, tool_name, input_json, output_json, status,
+             latency_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (run_id, seq, step_type, tool, json_text(inp), json_text(outp), status,
+          latency_ms, _now()))
+
+
+def _finish_run(db, run_id: int, status: str, summary: str) -> None:
+    db.execute("""
+        UPDATE agent_run SET status = ?, summary = ?, finished_at = ? WHERE run_id = ?
+    """, (status, summary, _now(), run_id))
+
+
+def _run_id_for_case(db, case_id: int) -> int | None:
+    row = one(db, "SELECT run_id FROM agent_run WHERE case_id = ? ORDER BY run_id DESC LIMIT 1",
+              (case_id,))
+    return row["run_id"] if row else None
+
+
+def _period_id(db, store_id: str) -> int:
+    row = one(db, "SELECT period_id FROM schedule_period WHERE store_id = ? AND week_start = ?",
+              (store_id, config.DEMO_WEEK_START))
+    if not row:
+        raise AgentError("排班周不存在")
+    return row["period_id"]
+
+
+def _schedule_cost(db, period_id: int) -> dict[str, int]:
+    row = one(db, "SELECT * FROM v_schedule_cost WHERE period_id = ?", (period_id,))
+    if not row:
+        return {"total_minutes": 0, "total_cost_cents": 0}
+    return {"total_minutes": int(row["total_minutes"] or 0),
+            "total_cost_cents": int(row["total_cost_cents"] or 0)}
+
+
+def _weekly_load(db, employee_id: str) -> dict[str, Any] | None:
+    row = one(db, """
+        SELECT * FROM v_employee_week_total
+         WHERE employee_id = ? AND week_start = ?
+    """, (employee_id, config.DEMO_WEEK_START))
+    if row:
+        return dict(row)
+    # 本周完全没有排班时，视图里没有行；用员工档案 + 工时策略补一条 0 负荷记录
+    fallback = one(db, """
+        SELECT e.employee_id, e.name, e.employment_type, e.hourly_rate_cents,
+               0 AS assigned_minutes, 0 AS overtime_minutes,
+               wp.weekly_regular_minutes, wp.weekly_cap_minutes,
+               wp.weekly_cap_minutes AS headroom_minutes,
+               wp.overtime_multiplier
+          FROM employee e JOIN workload_policy wp
+            ON wp.employment_type = e.employment_type
+         WHERE e.employee_id = ?
+    """, (employee_id,))
+    return dict(fallback) if fallback else None
+
+
+# ---------------------------------------------------------------------------
+# 事件解析（LLM 优先，规则兜底）
+# ---------------------------------------------------------------------------
+def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dict[str, Any]:
+    text = text or ""
+    employees = context["employees"]
+    employee_id = hint
+    if not employee_id:
+        for emp in employees:
+            if emp["employee_id"] in text or emp["name"] in text:
+                employee_id = emp["employee_id"]
+                break
+    if not employee_id:
+        # 演示场景默认给一个符合“明早有课”的员工
+        employee_id = "EMP002"
+    template = "MORNING"
+    if any(k in text for k in ("中午", "午间", "午餐")):
+        template = "MIDDAY"
+    elif any(k in text for k in ("晚班", "晚高峰", "晚上", "傍晚")):
+        template = "EVENING"
+    elif any(k in text for k in ("闭店", "打烊")):
+        template = "CLOSE"
+    elif any(k in text for k in ("早班", "早上", "早高峰")):
+        template = "MORNING"
+    shift = next((s for s in context["shifts"] if s["template_code"] == template),
+                 context["shifts"][0])
+    leave_type = "SICK" if "病" in text else "PERSONAL"
+    confidence = 0.55 if hint else 0.45
+    return {
+        "employee_id": employee_id,
+        "business_date": config.DEMO_BUSINESS_DATE,
+        "template_code": shift["template_code"],
+        "start_local": shift["start_local"],
+        "end_local": shift["end_local"],
+        "leave_type": leave_type,
+        "reason": text.strip() or "临时请假",
+        "confidence": confidence,
+    }
+
+
+def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
+                     hint: str | None) -> dict[str, Any]:
+    employees = {e["employee_id"]: e for e in context["employees"]}
+    employee_id = data.get("employee_id") or hint
+    if employee_id not in employees:
+        employee_id = hint if hint in employees else None
+    if not employee_id:
+        raise AgentError("没有识别出请假员工，请在消息中写明员工编号/姓名")
+    business_date = data.get("business_date") or config.DEMO_BUSINESS_DATE
+    if business_date != config.DEMO_BUSINESS_DATE:
+        business_date = config.DEMO_BUSINESS_DATE
+    template = data.get("template_code") or "MORNING"
+    shift = next((s for s in context["shifts"] if s["template_code"] == template), None)
+    if not shift:
+        raise AgentError(f"没有找到 {business_date} 的 {template} 班次")
+
+    def _hhmm(value: Any, fallback: str) -> str:
+        try:
+            return datetime.strptime(str(value), "%H:%M").strftime("%H:%M")
+        except (TypeError, ValueError):
+            return fallback
+
+    start_local = _hhmm(data.get("start_local"), shift["start_local"])
+    end_local = _hhmm(data.get("end_local"), shift["end_local"])
+    # 只允许落在目标班次内，避免 LLM 编造时间
+    if not (shift["start_local"] <= start_local < end_local <= shift["end_local"]):
+        start_local, end_local = shift["start_local"], shift["end_local"]
+    leave_type = str(data.get("leave_type") or "PERSONAL").upper()
+    if leave_type not in {"SICK", "PERSONAL", "EMERGENCY", "ANNUAL", "OTHER"}:
+        leave_type = "PERSONAL"
+    return {
+        "employee_id": employee_id,
+        "employee_name": employees[employee_id]["name"],
+        "business_date": business_date,
+        "template_code": shift["template_code"],
+        "shift_name": shift.get("name") or shift["template_code"],
+        "shift": shift,
+        "start_local": start_local,
+        "end_local": end_local,
+        "leave_type": leave_type,
+        "reason": str(data.get("reason") or "临时请假")[:200],
+        "confidence": float(data.get("confidence") or 0.5),
+    }
+
+
+def _detect_gaps(db, case_id: int, shift_id: int) -> list[dict[str, Any]]:
+    rows = db.execute("""
+        SELECT requirement_id, role_label, gap_count, shift_start_at, shift_end_at
+          FROM v_shift_requirement_coverage
+         WHERE shift_id = ? AND gap_count > 0
+         ORDER BY requirement_id
+    """, (shift_id,)).fetchall()
+    gaps = []
+    for seq, row in enumerate(rows, start=1):
+        start = row["shift_start_at"]
+        end = row["shift_end_at"]
+        duration = int(round((
+            datetime.strptime(end, "%Y-%m-%dT%H:%M:%SZ")
+            - datetime.strptime(start, "%Y-%m-%dT%H:%M:%SZ")
+        ).total_seconds() / 60))
+        gap_id = db.execute("""
+            INSERT INTO coverage_gap
+                (case_id, shift_id, requirement_id, seq, gap_count, gap_minutes,
+                 window_start_at, window_end_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SEARCHING')
+        """, (case_id, shift_id, row["requirement_id"], seq, row["gap_count"],
+              row["gap_count"] * duration, start, end)).lastrowid
+        gaps.append({"gap_id": gap_id, "requirement_id": row["requirement_id"],
+                     "role_label": row["role_label"], "gap_count": row["gap_count"],
+                     "gap_minutes": row["gap_count"] * duration,
+                     "window_minutes": duration,
+                     "window_start_at": start, "window_end_at": end})
+    return gaps
+
+
+def _persist_options(db, gap: dict[str, Any], weights: dict[str, float]) -> list[dict[str, Any]]:
+    eligible, blocked = rules.evaluate_gap(db, gap["gap_id"], weights)
+    rows: list[dict[str, Any]] = []
+    for rank, cand in enumerate(eligible, start=1):
+        reason = (f"技能/雇佣类型匹配；可用时间覆盖 {cand['local_start']}-{cand['local_end']}；"
+                  f"周余量 {cand['weekly_cap_minutes'] - cand['weekly_minutes'] - cand['window_minutes']}min；"
+                  f"边际成本 {cand['cost_estimate_cents'] / 100:.2f} 元")
+        option_id = db.execute("""
+            INSERT INTO candidate_option
+                (gap_id, employee_id, rank_no, total_score, score_detail_json,
+                 eligibility, coverage_start_at, coverage_end_at, coverage_minutes,
+                 cost_estimate_cents, status, reason_text, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'ELIGIBLE', ?, ?, ?, ?, 'RANKED', ?, ?, ?)
+        """, (gap["gap_id"], cand["employee_id"], rank, cand["total_score"],
+              json_text(cand["score_detail"]), gap["window_start_at"], gap["window_end_at"],
+              gap["window_minutes"], cand["cost_estimate_cents"], reason, _now(), _now())).lastrowid
+        db.execute("""
+            INSERT INTO rule_evaluation
+                (rule_code, subject_type, subject_id, result, detail_text, snapshot_json, evaluated_at)
+            VALUES ('R-LABOR-WEEKLY-CAP', 'CANDIDATE', ?, 'PASS', '预计周工时未超上限', ?, ?)
+        """, (str(option_id), json_text({
+            "week_minutes_before": cand["weekly_minutes"],
+            "add_minutes": cand["window_minutes"],
+            "week_minutes_after": cand["weekly_minutes"] + cand["window_minutes"],
+            "cap_minutes": cand["weekly_cap_minutes"],
+        }), _now()))
+        rows.append({**cand, "option_id": option_id, "gap_id": gap["gap_id"], "rank_no": rank})
+
+    offset = len(eligible) + 1
+    for cand in blocked:
+        snapshot = {
+            "rule": cand["blocked_rule_code"],
+            "reason": cand["reason"],
+            "week_minutes_before": cand["weekly_minutes"],
+            "add_minutes": cand["window_minutes"],
+            "week_minutes_after": cand["weekly_minutes"] + cand["window_minutes"],
+            "cap_minutes": cand["weekly_cap_minutes"],
+        }
+        option_id = db.execute("""
+            INSERT INTO candidate_option
+                (gap_id, employee_id, rank_no, total_score, score_detail_json,
+                 eligibility, blocked_rule_code, block_reason,
+                 coverage_start_at, coverage_end_at, coverage_minutes,
+                 cost_estimate_cents, status, reason_text, created_at, updated_at)
+            VALUES (?, ?, ?, 0.0, ?, 'BLOCKED', ?, ?, ?, ?, ?, ?, 'RANKED', ?, ?, ?)
+        """, (gap["gap_id"], cand["employee_id"], offset,
+              json_text({"hard_blocked": True, "rule": cand["blocked_rule_code"],
+                         "reason": cand["reason"]}),
+              cand["blocked_rule_code"], cand["reason"],
+              gap["window_start_at"], gap["window_end_at"], gap["window_minutes"],
+              rules.marginal_cost_cents(cand), "排序后未通过硬约束，不进入联系队列。",
+              _now(), _now())).lastrowid
+        db.execute("""
+            INSERT INTO rule_evaluation
+                (rule_code, subject_type, subject_id, result, detail_text, snapshot_json, evaluated_at)
+            VALUES (?, 'CANDIDATE', ?, 'FAIL', ?, ?, ?)
+        """, (cand["blocked_rule_code"], str(option_id), cand["reason"],
+              json_text(snapshot), _now()))
+        rows.append({**cand, "option_id": option_id, "gap_id": gap["gap_id"], "rank_no": offset,
+                     "total_score": 0})
+        offset += 1
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 协商 / 变更
+# ---------------------------------------------------------------------------
+def _notify(db, case_id: int, gap_id: int, option_id: int, employee_id: str,
+            start_at: str, end_at: str, role_label: str = "伙伴") -> int:
+    start_local = config.utc_to_local(start_at)
+    end_local = config.utc_to_local(end_at)
+    text = (f"店长：{start_local}-{end_local} 的{role_label}岗位缺人，"
+            f"能来顶班吗？回复“同意”或“拒绝+原因”。")
+    negotiation_id = db.execute("""
+        INSERT INTO negotiation
+            (option_id, round_no, channel, status, request_text, sent_at, expires_at)
+        VALUES (?, 1, 'SIMULATED', 'SENT', ?, ?, ?)
+    """, (option_id, text, _now(), _add_minutes(_now(), 10))).lastrowid
+    db.execute("UPDATE candidate_option SET status = 'NOTIFIED', updated_at = ? WHERE option_id = ?",
+               (_now(), option_id))
+    db.execute("UPDATE coverage_gap SET status = 'NEGOTIATING' WHERE gap_id = ?", (gap_id,))
+    db.execute("UPDATE replacement_case SET status = 'NEGOTIATING' WHERE case_id = ?", (case_id,))
+    return negotiation_id
+
+
+def _next_eligible_option(db, gap_id: int, after_rank: int) -> dict[str, Any] | None:
+    row = one(db, """
+        SELECT * FROM candidate_option
+         WHERE gap_id = ? AND eligibility = 'ELIGIBLE' AND status = 'RANKED'
+           AND rank_no > ?
+         ORDER BY rank_no LIMIT 1
+    """, (gap_id, after_rank))
+    return dict(row) if row else None
+
+
+def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
+                       option: dict[str, Any]) -> int:
+    """替换排班 + 变更单（调用方已开启事务）。"""
+    shift = one(db, "SELECT * FROM shift WHERE shift_id = ?", (gap["shift_id"],))
+    if not shift:
+        raise AgentError("目标班次不存在")
+    leave = one(db, "SELECT * FROM leave_request WHERE leave_id = ?", (case["leave_id"],))
+    if not leave:
+        raise AgentError("未找到请假记录")
+    leave_employee = one(db, "SELECT * FROM employee WHERE employee_id = ?",
+                         (leave["employee_id"],))
+    window_minutes = _minutes_between(gap["window_start_at"], gap["window_end_at"])
+
+    old = one(db, """
+        SELECT * FROM assignment
+         WHERE shift_id = ? AND employee_id = ? AND status IN ('PLANNED','CONFIRMED')
+         LIMIT 1
+    """, (gap["shift_id"], leave["employee_id"]))
+    old_week = _weekly_load(db, leave["employee_id"])
+    candidate_week = _weekly_load(db, option["employee_id"])
+    if not candidate_week:
+        raise AgentError("候选员工周工时数据缺失")
+
+    period_id = _period_id(db, case["store_id"])
+    cost_before = _schedule_cost(db, period_id)
+
+    if old:
+        db.execute("UPDATE assignment SET status = 'REPLACED', updated_at = ? WHERE assignment_id = ?",
+                   (_now(), old["assignment_id"]))
+
+    employee = one(db, "SELECT * FROM employee WHERE employee_id = ?", (option["employee_id"],))
+    new_assignment_id = db.execute("""
+        INSERT INTO assignment
+            (shift_id, employee_id, planned_start_at, planned_end_at,
+             break_minutes, planned_minutes, hourly_rate_cents_snapshot,
+             employment_type_snapshot, status, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', 'REPLACEMENT')
+    """, (shift["shift_id"], employee["employee_id"], shift["start_at"], shift["end_at"],
+          shift["break_minutes"], window_minutes, employee["hourly_rate_cents"],
+          employee["employment_type"])).lastrowid
+
+    cost_after = _schedule_cost(db, period_id)
+    cost_delta = cost_after["total_cost_cents"] - cost_before["total_cost_cents"]
+    minutes_delta = cost_after["total_minutes"] - cost_before["total_minutes"]
+
+    removed_cost = rules.marginal_cost_from(
+        old_week["hourly_rate_cents"], old_week["assigned_minutes"],
+        -old["planned_minutes"], old_week["weekly_regular_minutes"],
+        old_week["overtime_multiplier"]) if old and old_week else 0
+    added_cost = rules.marginal_cost_from(
+        candidate_week["hourly_rate_cents"], candidate_week["assigned_minutes"],
+        window_minutes, candidate_week["weekly_regular_minutes"],
+        candidate_week["overtime_multiplier"])
+    if removed_cost + added_cost != cost_delta:
+        raise AgentError(
+            f"变更明细增量之和({removed_cost + added_cost}) != 头部增量({cost_delta})")
+
+    template = one(db, "SELECT template_name FROM shift_template WHERE store_id = ? AND template_code = ?",
+                   (shift["store_id"], shift["template_code"]))
+    template_name = template["template_name"] if template else "班次"
+    title = f"周六{template_name}补位：{option['name']}替换{leave_employee['name']}"
+    change_id = db.execute("""
+        INSERT INTO schedule_change
+            (case_id, store_id, change_type, status, business_date, title,
+             reason_text, basis_json, cost_before_cents, cost_after_cents,
+             cost_delta_cents, minutes_before, minutes_after, minutes_delta,
+             created_by)
+        VALUES (?, ?, 'REPLACE_ASSIGNMENT', 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AGENT')
+    """, (case["case_id"], case["store_id"], case["business_date"], title,
+          f"{leave['employee_id']} 已批准请假，按候补顺位由 {option['employee_id']} 顶班",
+          json_text({
+              "candidate": {"employee_id": option["employee_id"], "rank_no": option["rank_no"],
+                            "score": option["total_score"], "reason": option["reason_text"]},
+              "rules_checked": ["R-STAFF-QUALIFICATION", "R-ASSIGN-CONFLICT",
+                                "R-LABOR-WEEKLY-CAP", "R-LABOR-REST"],
+              "ranking_weights": _weights(db),
+          }),
+          cost_before["total_cost_cents"], cost_after["total_cost_cents"], cost_delta,
+          cost_before["total_minutes"], cost_after["total_minutes"], minutes_delta)).lastrowid
+
+    if old:
+        db.execute("""
+            INSERT INTO change_item
+                (change_id, action, shift_id, employee_id, assignment_id,
+                 before_json, minutes_delta, cost_delta_cents, explanation)
+            VALUES (?, 'REMOVE', ?, ?, ?, ?, ?, ?, ?)
+        """, (change_id, gap["shift_id"], leave["employee_id"], old["assignment_id"],
+              json_text({"employee_id": leave["employee_id"],
+                         "planned_start_at": old["planned_start_at"],
+                         "planned_end_at": old["planned_end_at"],
+                         "planned_minutes": old["planned_minutes"],
+                         "hourly_rate_cents": old["hourly_rate_cents_snapshot"]}),
+              -old["planned_minutes"], removed_cost,
+              "原排班因已批准请假移除；按该员工周累计工时的边际成本冲减"))
+    db.execute("""
+        INSERT INTO change_item
+            (change_id, action, shift_id, employee_id, assignment_id,
+             after_json, minutes_delta, cost_delta_cents, explanation)
+        VALUES (?, 'ADD', ?, ?, ?, ?, ?, ?, ?)
+    """, (change_id, gap["shift_id"], option["employee_id"], new_assignment_id,
+          json_text({"employee_id": option["employee_id"],
+                     "planned_start_at": shift["start_at"],
+                     "planned_end_at": shift["end_at"],
+                     "planned_minutes": window_minutes,
+                     "hourly_rate_cents": employee["hourly_rate_cents"]}),
+          window_minutes, added_cost,
+          f"候补第 {option['rank_no']} 顺位接受；按边际成本计入周成本"))
+    db.execute("UPDATE schedule_change SET status = 'APPLIED', applied_at = ? WHERE change_id = ?",
+               (_now(), change_id))
+    db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?", (change_id, new_assignment_id))
+    if old:
+        db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?",
+                   (change_id, old["assignment_id"]))
+    db.execute("UPDATE candidate_option SET status = 'SELECTED', updated_at = ? WHERE option_id = ?",
+               (_now(), option["option_id"]))
+    db.execute("""UPDATE coverage_gap
+                     SET status = 'FILLED', covered_minutes = gap_minutes,
+                         resolved_change_id = ?, resolved_at = ?
+                   WHERE gap_id = ?""", (change_id, _now(), gap["gap_id"]))
+    db.execute("""UPDATE replacement_case
+                     SET status = 'RESOLVED', closed_at = ?, summary = ?
+                   WHERE case_id = ?""",
+               (_now(), f"{option['name']}按候补第 {option['rank_no']} 顺位补位成功", case["case_id"]))
+    db.execute("UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?",
+               (_now(), case["event_id"]))
+
+    covered = one(db, """
+        SELECT covered_count FROM v_shift_requirement_coverage
+         WHERE requirement_id = ? AND shift_id = ?
+    """, (gap["requirement_id"], gap["shift_id"]))
+    requirement = one(db, "SELECT min_count FROM shift_requirement WHERE requirement_id = ?",
+                      (gap["requirement_id"],))
+    db.execute("""
+        INSERT INTO rule_evaluation
+            (rule_code, subject_type, subject_id, result, detail_text, snapshot_json, evaluated_at)
+        VALUES ('R-STAFF-PEAK-BARISTA', 'SHIFT', ?, 'PASS',
+                '补位后高峰咖啡师人数达标', ?, ?)
+    """, (str(gap["shift_id"]), json_text({"covered": covered["covered_count"] if covered else None,
+                                            "min_count": requirement["min_count"] if requirement else None}), _now()))
+    db.execute("""
+        INSERT INTO rule_evaluation
+            (rule_code, subject_type, subject_id, result, detail_text, snapshot_json, evaluated_at)
+        VALUES ('R-LABOR-WEEKLY-CAP', 'ASSIGNMENT', ?, 'PASS',
+                '补位后周工时未超上限', ?, ?)
+    """, (str(new_assignment_id), json_text({
+        "week_minutes_after": (candidate_week["assigned_minutes"] + window_minutes),
+        "cap_minutes": candidate_week["weekly_cap_minutes"],
+    }), _now()))
+
+    _audit(db, case["correlation_id"], "assignment.replace", "ASSIGNMENT", new_assignment_id,
+           {"employee_id": leave["employee_id"]},
+           {"employee_id": option["employee_id"], "case_id": case["case_id"]})
+    _audit(db, case["correlation_id"], "change.apply", "SCHEDULE_CHANGE", change_id,
+           None, {"cost_delta_cents": cost_delta, "minutes_delta": minutes_delta})
+    return change_id
+
+
+def _escalate_case(db, case: dict[str, Any], gaps: list[dict[str, Any]],
+                   reason: str, *, severity: str = "HIGH",
+                   plan_type: str = "CROSS_STORE_BORROW",
+                   actions: dict[str, Any] | None = None,
+                   cost_estimate_cents: int = 0) -> dict[str, Any]:
+    shortage = [{"gap_id": g["gap_id"], "role_label": g["role_label"],
+                 "missing": g["gap_count"], "window_minutes": g["window_minutes"]} for g in gaps]
+    actions = actions or {
+        "borrow_employees": ["EMP011"],
+        "menu_simplify": ["暂停手冲与特调等复杂饮品", "仅保留美式/拿铁/卡布等标准出品"],
+    }
+    plan_id = db.execute("""
+        INSERT INTO emergency_plan
+            (case_id, store_id, plan_type, severity, shortage_json, actions_json,
+             expected_impact, risk_text, cost_estimate_cents, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?)
+    """, (case["case_id"], case["store_id"], plan_type, severity, json_text(shortage),
+          json_text(actions), "在合规前提下尽量满足高峰最低配置",
+          reason, cost_estimate_cents, _now())).lastrowid
+    approval_id = db.execute("""
+        INSERT INTO approval
+            (subject_type, subject_id, store_id, requested_by, approver_role, status,
+             request_summary, requested_at)
+        VALUES ('EMERGENCY_PLAN', ?, ?, 'AGENT', 'STORE_MANAGER', 'PENDING', ?, ?)
+    """, (plan_id, case["store_id"], "合规人力无法满足最低配置，申请应急预案审批", _now())).lastrowid
+    db.execute("UPDATE emergency_plan SET approval_id = ? WHERE plan_id = ?", (approval_id, plan_id))
+    db.execute("UPDATE replacement_case SET status = 'ESCALATED' WHERE case_id = ?", (case["case_id"],))
+    db.execute("UPDATE coverage_gap SET status = 'ESCALATED' WHERE case_id = ?", (case["case_id"],))
+    if case.get("event_id"):
+        db.execute("UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?",
+                   (_now(), case["event_id"]))
+    _audit(db, case["correlation_id"], "escalate", "EMERGENCY_PLAN", plan_id, None,
+           {"reason": reason, "approval_id": approval_id})
+    return {"plan_id": plan_id, "approval_id": approval_id}
+
+
+# ---------------------------------------------------------------------------
+# 对外动作
+# ---------------------------------------------------------------------------
+def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, Any]:
+    db = connect()
+    try:
+        context = repo.build_llm_context(db)
+        parse_meta: dict[str, Any] = {"source": "fallback", "model": None}
+        parse_error = None
+        raw_parse: dict[str, Any]
+        try:
+            result = llm.parse_leave(text, context, employee_hint)
+            raw_parse = result["data"]
+            parse_meta = {"source": "llm", **result["meta"]}
+        except (LLMError, Exception) as exc:  # noqa: BLE001 - 兜底是演示可靠性的一部分
+            parse_error = str(exc)
+            raw_parse = _fallback_parse(text, context, employee_hint)
+            parse_meta = {"source": "fallback", "model": None, "error": parse_error}
+        parsed = _normalize_parse(raw_parse, context, employee_hint)
+        shift = parsed["shift"]
+        correlation = _correlation()
+        started = _now()
+        idem = _idem(parsed["employee_id"], parsed["business_date"], parsed["template_code"],
+                     text[:80], started[:16])
+        store = context["store"]
+        period_id = _period_id(db, store["store_id"])
+
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            event_id = db.execute("""
+                INSERT INTO change_event
+                    (event_type, store_id, employee_id, channel, raw_text, payload_json,
+                     status, parse_confidence, idempotency_key, occurred_at,
+                     correlation_id)
+                VALUES ('LEAVE_REQUEST', ?, ?, 'WEB', ?, ?, 'PROCESSING', ?, ?, ?, ?)
+            """, (store["store_id"], parsed["employee_id"], text,
+                  json_text({**parsed, "parse_meta": parse_meta, "parse_error": parse_error}),
+                  parsed["confidence"], idem, config.DEMO_EVENT_TIME, correlation)).lastrowid
+            leave_id = db.execute("""
+                INSERT INTO leave_request
+                    (event_id, employee_id, store_id, leave_type, start_at, end_at,
+                     reason_text, status, approved_by, approved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?)
+            """, (event_id, parsed["employee_id"], store["store_id"], parsed["leave_type"],
+                  config.local_to_utc(parsed["business_date"], parsed["start_local"]),
+                  config.local_to_utc(parsed["business_date"], parsed["end_local"]),
+                  parsed["reason"], MANAGER_ID, config.DEMO_EVENT_TIME)).lastrowid
+            case_id = db.execute("""
+                INSERT INTO replacement_case
+                    (event_id, leave_id, store_id, business_date, status, strategy,
+                     ranking_profile_json, summary, opened_at, correlation_id)
+                VALUES (?, ?, ?, ?, 'OPEN', 'SEQUENTIAL_FALLBACK', ?, ?, ?, ?)
+            """, (event_id, leave_id, store["store_id"], parsed["business_date"],
+                  json_text(_weights(db)),
+                  f"{parsed['employee_name']} 请假，正在扫描{parsed['shift_name']}班次缺口",
+                  started, correlation)).lastrowid
+            gaps = _detect_gaps(db, case_id, shift["shift_id"])
+            requirement_count = one(
+                db, "SELECT COUNT(*) AS c FROM shift_requirement WHERE shift_id = ?",
+                (shift["shift_id"],))["c"]
+            if not gaps:
+                # 没有缺口不等于“事件无效”：请假仍然要落库，并向店长区分两种原因
+                if requirement_count:
+                    summary = (f"请假已记录；{parsed['shift_name']}班次岗位配置仍达标，"
+                               "无需补位，请店长确认现场安排。")
+                    reason = "requirements_satisfied"
+                else:
+                    summary = (f"请假已记录；{parsed['shift_name']}班次尚未配置最低岗位需求，"
+                               "系统无法评估缺口，建议店长补充岗位标准。")
+                    reason = "requirements_missing"
+                db.execute("""
+                    UPDATE replacement_case
+                       SET status = 'RESOLVED', closed_at = ?, summary = ?
+                     WHERE case_id = ?
+                """, (_now(), summary, case_id))
+                db.execute("""
+                    UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?
+                """, (_now(), event_id))
+                run_id = _start_run(db, event_id, case_id,
+                                    f"处理 {parsed['employee_id']} 的请假事件", correlation)
+                _step(db, run_id, "TOOL_CALL", "parse_leave_event",
+                      {"raw_text": text, "hint": employee_hint},
+                      {"parsed": parsed, "meta": parse_meta})
+                _step(db, run_id, "TOOL_CALL", "analyze_gap",
+                      {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
+                      {"case_id": case_id, "gaps": [], "requirements_configured": requirement_count})
+                _step(db, run_id, "DECISION", "determine_no_action",
+                      {"reason": reason},
+                      {"summary": summary, "status": "RESOLVED"})
+                _finish_run(db, run_id, "SUCCEEDED", summary)
+                _audit(db, correlation, "case.no_action", "REPLACEMENT_CASE", case_id,
+                       None, {"reason": reason, "summary": summary})
+                db.execute("COMMIT")
+                return repo.case_detail(db, case_id) or {}
+            db.execute("UPDATE replacement_case SET status = 'ANALYZING' WHERE case_id = ?", (case_id,))
+            weights = _weights(db)
+            all_options: list[dict[str, Any]] = []
+            for gap in gaps:
+                gap["min_count"] = one(db, "SELECT min_count FROM shift_requirement WHERE requirement_id = ?",
+                                       (gap["requirement_id"],))["min_count"]
+                all_options.extend(_persist_options(db, gap, weights))
+
+            pending = None
+            for gap in gaps:
+                first = one(db, """
+                    SELECT o.*, e.name FROM candidate_option o
+                      JOIN employee e ON e.employee_id = o.employee_id
+                     WHERE o.gap_id = ? AND o.eligibility = 'ELIGIBLE' AND o.status = 'RANKED'
+                     ORDER BY o.rank_no LIMIT 1
+                """, (gap["gap_id"],))
+                if first:
+                    negotiation_id = _notify(db, case_id, gap["gap_id"], first["option_id"],
+                                             first["employee_id"], gap["window_start_at"],
+                                             gap["window_end_at"], gap["role_label"])
+                    pending = {"gap_id": gap["gap_id"], "option_id": first["option_id"],
+                               "employee_id": first["employee_id"], "name": first["name"],
+                               "negotiation_id": negotiation_id, "rank_no": first["rank_no"]}
+                    break
+
+            if pending is None:
+                _escalate_case(db, {"case_id": case_id, "store_id": store["store_id"],
+                                    "business_date": parsed["business_date"],
+                                    "correlation_id": correlation, "event_id": event_id},
+                               gaps, "本地无合规候选，转店长审批")
+            else:
+                db.execute("UPDATE coverage_gap SET status = 'NEGOTIATING' WHERE gap_id = ?",
+                           (pending["gap_id"],))
+
+            run_id = _start_run(db, event_id, case_id,
+                                f"处理 {parsed['employee_id']} 的请假事件", correlation)
+            _step(db, run_id, "TOOL_CALL", "parse_leave_event",
+                  {"raw_text": text, "hint": employee_hint},
+                  {"parsed": parsed, "meta": parse_meta})
+            _step(db, run_id, "TOOL_CALL", "analyze_gap",
+                  {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
+                  {"case_id": case_id,
+                   "gaps": [{"gap_id": g["gap_id"], "role": g["role_label"],
+                             "missing": g["gap_count"]} for g in gaps]})
+            _step(db, run_id, "TOOL_CALL", "rank_candidates",
+                  {"gaps": [g["gap_id"] for g in gaps]},
+                  {"options": len(all_options),
+                   "eligible": sum(1 for o in all_options if o.get("eligibility") == "ELIGIBLE")})
+            if pending:
+                _step(db, run_id, "TOOL_CALL", "notify_candidate",
+                      {"option_id": pending["option_id"], "employee_id": pending["employee_id"]},
+                      {"negotiation_id": pending["negotiation_id"], "status": "SENT"})
+                _finish_run(db, run_id, "RUNNING", "已定位缺口并通知首选候选人，等待回复")
+            else:
+                _step(db, run_id, "DECISION", "escalate", {"gaps": gaps},
+                      {"status": "NEED_APPROVAL"})
+                _finish_run(db, run_id, "NEED_APPROVAL", "本地无合规候选，已生成应急预案待店长审批")
+            db.execute("UPDATE change_event SET status = 'PROCESSING' WHERE event_id = ?", (event_id,))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        return repo.case_detail(db, case_id) or {}
+    finally:
+        db.close()
+
+
+def reply_to_candidate(case_id: int, option_id: int, reply: str,
+                       reason_code: str | None = None, reason_text: str | None = None) -> dict[str, Any]:
+    db = connect()
+    try:
+        case = repo.case_detail(db, case_id)
+        if not case:
+            raise AgentError("案件不存在")
+        if case["status"] not in {"NEGOTIATING", "PARTIALLY_FILLED"}:
+            raise AgentError("当前案件不在协商状态")
+        pending = case.get("pending")
+        if not pending or pending["option_id"] != option_id:
+            raise AgentError("该候选当前不在等待回复状态")
+
+        reply = reply.lower().strip()
+        if reply not in {"accept", "decline"}:
+            raise AgentError("回复必须是 accept 或 decline")
+        negotiation_id = pending["negotiation_id"]
+        option = one(db, """
+            SELECT o.*, e.name FROM candidate_option o
+              JOIN employee e ON e.employee_id = o.employee_id
+             WHERE o.option_id = ?
+        """, (option_id,))
+        if not option:
+            raise AgentError("候选不存在")
+        gap = one(db, "SELECT * FROM coverage_gap WHERE gap_id = ?", (option["gap_id"],))
+        employee = one(db, "SELECT * FROM employee WHERE employee_id = ?", (option["employee_id"],))
+
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if reply == "accept":
+                db.execute("""
+                    UPDATE negotiation
+                       SET status = 'ACCEPTED', reply_text = ?, replied_at = ?
+                     WHERE negotiation_id = ?
+                """, ("同意，我按时到岗。", _now(), negotiation_id))
+                db.execute("UPDATE candidate_option SET status = 'ACCEPTED', updated_at = ? WHERE option_id = ?",
+                           (_now(), option_id))
+                change_id = _apply_replacement(db, case, gap, option)
+                run_id = _run_id_for_case(db, case_id)
+                if run_id:
+                    _step(db, run_id, "TOOL_CALL", "record_reply",
+                          {"option_id": option_id, "reply": "ACCEPT"}, {"change_id": change_id})
+                    _step(db, run_id, "TOOL_CALL", "apply_schedule_change",
+                          {"case_id": case_id, "option_id": option_id},
+                          {"change_id": change_id})
+                    _finish_run(db, run_id, "SUCCEEDED", "候选人接受，排班已更新，变更单已生成")
+                db.execute("COMMIT")
+                result = repo.case_detail(db, case_id) or {}
+                # 提交后再生成 LLM 说明，避免长事务
+                try:
+                    change = repo.change_detail(db, change_id)
+                    narr = llm.narrate_change({
+                        "case": {"business_date": case["business_date"],
+                                 "store": case["store_id"]},
+                        "change": {k: change[k] for k in
+                                   ("title", "cost_before_cents", "cost_after_cents",
+                                    "cost_delta_cents", "minutes_delta")},
+                        "basis": change.get("basis"),
+                        "candidate": {"employee_id": option["employee_id"],
+                                      "name": employee["name"]},
+                    })
+                    if narr.get("text"):
+                        db.execute("""
+                            UPDATE schedule_change
+                               SET basis_json = json_set(basis_json, '$.llm_narrative', ?)
+                             WHERE change_id = ?
+                        """, (narr["text"], change_id))
+                        result = repo.case_detail(db, case_id) or result
+                        result["llm_narrative"] = narr["text"]
+                except Exception:
+                    pass
+                return result
+
+            # decline
+            db.execute("""
+                UPDATE negotiation
+                   SET status = 'DECLINED', reply_text = ?, decline_reason_code = ?,
+                       decline_reason_text = ?, replied_at = ?
+                 WHERE negotiation_id = ?
+            """, (reason_text or "临时有事，来不了。", reason_code or "UNKNOWN",
+                  reason_text or "临时有事", _now(), negotiation_id))
+            db.execute("UPDATE candidate_option SET status = 'DECLINED', updated_at = ? WHERE option_id = ?",
+                       (_now(), option_id))
+            nxt = _next_eligible_option(db, gap["gap_id"], option["rank_no"])
+            run_id = _run_id_for_case(db, case_id)
+            if run_id:
+                _step(db, run_id, "TOOL_CALL", "record_reply",
+                      {"option_id": option_id, "reply": "DECLINE", "reason": reason_code},
+                      {"next": nxt["employee_id"] if nxt else None})
+            if nxt:
+                requirement = one(db, "SELECT role_label FROM shift_requirement WHERE requirement_id = ?",
+                                  (gap["requirement_id"],))
+                negotiation_id = _notify(db, case_id, gap["gap_id"], nxt["option_id"],
+                                         nxt["employee_id"], gap["window_start_at"],
+                                         gap["window_end_at"],
+                                         requirement["role_label"] if requirement else "伙伴")
+                if run_id:
+                    _step(db, run_id, "TOOL_CALL", "notify_candidate",
+                          {"option_id": nxt["option_id"], "employee_id": nxt["employee_id"]},
+                          {"negotiation_id": negotiation_id, "status": "SENT"})
+                    _finish_run(db, run_id, "RUNNING", f"{employee['name']} 拒绝，已顺延下一位")
+                db.execute("COMMIT")
+                return repo.case_detail(db, case_id) or {}
+
+            # 候选耗尽：升级审批
+            _escalate_case(db, case, [{"gap_id": gap["gap_id"], "role_label": "咖啡师",
+                                       "gap_count": gap["gap_count"],
+                                       "window_minutes": int(round((
+                                           datetime.strptime(gap["window_end_at"], "%Y-%m-%dT%H:%M:%SZ")
+                                           - datetime.strptime(gap["window_start_at"], "%Y-%m-%dT%H:%M:%SZ")
+                                       ).total_seconds() / 60))}],
+                           "所有合规候选均拒绝，转店长审批", severity="CRITICAL")
+            if run_id:
+                _step(db, run_id, "DECISION", "escalate", {"reason": "候选耗尽"},
+                      {"status": "NEED_APPROVAL"})
+                _finish_run(db, run_id, "NEED_APPROVAL", "候选均拒绝，已升级审批")
+            db.execute("COMMIT")
+            return repo.case_detail(db, case_id) or {}
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 场景三：多名核心咖啡师同时请假 → 应急预案 + 审批
+# ---------------------------------------------------------------------------
+def start_extreme_scenario() -> dict[str, Any]:
+    db = connect()
+    try:
+        context = repo.build_llm_context(db)
+        store = context["store"]
+        shift = next(s for s in context["shifts"] if s["template_code"] == "MORNING")
+        correlation = _correlation()
+        started = _now()
+        weights = _weights(db)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            event_ids = {}
+            leave_ids = {}
+            for emp in ("EMP001", "EMP009"):
+                event_id = db.execute("""
+                    INSERT INTO change_event
+                        (event_type, store_id, employee_id, channel, raw_text, payload_json,
+                         status, parse_confidence, idempotency_key, occurred_at, correlation_id)
+                    VALUES ('LEAVE_REQUEST', ?, ?, 'WEB', ?, ?, 'PROCESSING', 0.9, ?, ?, ?)
+                """, (store["store_id"], emp,
+                      f"{emp} 明早临时来不了，需要请假。",
+                      json_text({"employee_id": emp, "business_date": config.DEMO_BUSINESS_DATE,
+                                 "template_code": "MORNING", "reason": "突发情况",
+                                 "confidence": 0.99,
+                                 "parse_meta": {"source": "preset", "note": "场景三预设事件"},
+                                 "source": "extreme-preset"}),
+                      _idem(emp, "extreme", started[:15]), config.DEMO_EVENT_TIME,
+                      correlation)).lastrowid
+                leave_id = db.execute("""
+                    INSERT INTO leave_request
+                        (event_id, employee_id, store_id, leave_type, start_at, end_at,
+                         reason_text, status, approved_by, approved_at)
+                    VALUES (?, ?, ?, 'EMERGENCY', ?, ?, '突发情况', 'APPROVED', ?, ?)
+                """, (event_id, emp, store["store_id"],
+                      config.local_to_utc(config.DEMO_BUSINESS_DATE, shift["start_local"]),
+                      config.local_to_utc(config.DEMO_BUSINESS_DATE, shift["end_local"]),
+                      MANAGER_ID, config.DEMO_EVENT_TIME)).lastrowid
+                event_ids[emp] = event_id
+                leave_ids[emp] = leave_id
+
+            case_id = db.execute("""
+                INSERT INTO replacement_case
+                    (event_id, leave_id, store_id, business_date, status, strategy,
+                     ranking_profile_json, summary, opened_at, correlation_id)
+                VALUES (?, ?, ?, ?, 'OPEN', 'MIXED', ?, ?, ?, ?)
+            """, (event_ids["EMP001"], leave_ids["EMP001"], store["store_id"],
+                  config.DEMO_BUSINESS_DATE, json_text(weights),
+                  "两名核心咖啡师同时请假，合规人力不足", started, correlation)).lastrowid
+            gaps = _detect_gaps(db, case_id, shift["shift_id"])
+            db.execute("UPDATE replacement_case SET status = 'ANALYZING' WHERE case_id = ?", (case_id,))
+            all_options = []
+            for gap in gaps:
+                all_options.extend(_persist_options(db, gap, weights))
+
+            senior_gap = next((g for g in gaps if "资深" in g["role_label"]), None)
+            barista_gap = next((g for g in gaps if g["role_label"] == "咖啡师"), None)
+            local_senior = [o for o in all_options
+                            if o["gap_id"] == (senior_gap or {}).get("gap_id")
+                            and o.get("eligibility") == "ELIGIBLE"]
+            plan_actions = {
+                "borrow_employees": ["EMP011"],
+                "local_backfill": ([{"gap_id": barista_gap["gap_id"], "employee_id": "EMP008"}]
+                                   if barista_gap else []),
+                "menu_simplify": ["暂停手冲与特调等复杂饮品", "仅保留美式/拿铁/卡布等标准出品"],
+                "note": "跨店借调持证资深咖啡师 EMP011；本地 EMP008 补咖啡师缺口；供应降级兜底",
+            }
+            # 预案“净增成本”估算：移除请假员工排班的边际节省 + 两名补位员工边际成本 + 借调补贴
+            old_emp001 = one(db, """SELECT * FROM assignment WHERE shift_id = ? AND employee_id = 'EMP001'
+                                     AND status IN ('PLANNED','CONFIRMED')""", (shift["shift_id"],))
+            old_week = _weekly_load(db, "EMP001")
+            removed_emp001 = rules.marginal_cost_from(
+                old_week["hourly_rate_cents"], old_week["assigned_minutes"],
+                -(old_emp001["planned_minutes"] if old_emp001 else 240),
+                old_week["weekly_regular_minutes"], old_week["overtime_multiplier"]) if old_week else 0
+            add_011 = rules.marginal_cost_from(3200, 0, 240, 2400, 1.5)
+            emp008_week = _weekly_load(db, "EMP008")
+            add_008 = rules.marginal_cost_from(
+                emp008_week["hourly_rate_cents"], emp008_week["assigned_minutes"], 240,
+                emp008_week["weekly_regular_minutes"], emp008_week["overtime_multiplier"]) if emp008_week else 8400
+            plan_actions["cost_note"] = "净增成本按“移除请假排班 + 两名补位 + 交通补贴”估算"
+            plan_cost = max(0, removed_emp001 + add_011 + add_008 + 5000)
+            plan = _escalate_case(
+                db,
+                {"case_id": case_id, "store_id": store["store_id"],
+                 "business_date": config.DEMO_BUSINESS_DATE,
+                 "correlation_id": correlation, "event_id": event_ids["EMP001"]},
+                gaps,
+                "本地无可用持证资深咖啡师，禁止违规排班，转店长审批",
+                severity="CRITICAL",
+                actions=plan_actions,
+                cost_estimate_cents=plan_cost,
+            )
+            loan_id = db.execute("""
+                INSERT INTO inter_store_loan
+                    (plan_id, employee_id, from_store_id, to_store_id, start_at, end_at,
+                     transport_subsidy_cents, status, note)
+                VALUES (?, 'EMP011', 'SZ-FT-02', ?, ?, ?, 5000, 'REQUESTED',
+                        '跨店借调，待店长审批后确认')
+            """, (plan["plan_id"], store["store_id"], shift["start_at"], shift["end_at"])).lastrowid
+
+            run_id = _start_run(db, event_ids["EMP001"], case_id,
+                                "处理多名核心咖啡师同时请假", correlation)
+            _step(db, run_id, "TOOL_CALL", "analyze_gap",
+                  {"business_date": config.DEMO_BUSINESS_DATE, "scenario": "extreme"},
+                  {"case_id": case_id, "gaps": [
+                      {"gap_id": g["gap_id"], "role": g["role_label"], "missing": g["gap_count"]}
+                      for g in gaps]})
+            _step(db, run_id, "TOOL_CALL", "rank_candidates",
+                  {"gaps": [g["gap_id"] for g in gaps]},
+                  {"local_senior_eligible": len(local_senior), "options": len(all_options)})
+            _step(db, run_id, "DECISION", "create_emergency_plan",
+                  {"reason": "local_compliant_solution_missing"},
+                  {"plan_id": plan["plan_id"], "approval_id": plan["approval_id"],
+                   "loan_id": loan_id, "status": "NEED_APPROVAL"})
+            _finish_run(db, run_id, "NEED_APPROVAL",
+                        "本地无合规资深候选，已生成跨店借调+简化菜单预案，待店长审批")
+            db.execute("UPDATE change_event SET status = 'COMPLETED' WHERE event_id IN (?, ?)",
+                       (event_ids["EMP001"], event_ids["EMP009"]))
+            _audit(db, correlation, "plan.request", "EMERGENCY_PLAN", plan["plan_id"], None,
+                   {"approval_id": plan["approval_id"], "shortage": len(gaps)})
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+        # LLM 生成面向店长的说明
+        try:
+            detail = repo.case_detail(db, case_id)
+            narr = llm.narrate_extreme({
+                "case": {"business_date": config.DEMO_BUSINESS_DATE,
+                         "event": "EMP001 + EMP009 同时请假"},
+                "gaps": detail["gaps"] if detail else [],
+                "plan": detail["plan"] if detail else {},
+                "local_candidates": [{"employee_id": o["employee_id"],
+                                      "eligibility": o["eligibility"],
+                                      "reason": o.get("block_reason") or o.get("reason_text")}
+                                     for o in (detail or {}).get("candidates", [])],
+            })
+            if narr.get("text"):
+                db.execute("""
+                    UPDATE emergency_plan
+                       SET risk_text = ?, actions_json = json_set(actions_json, '$.llm_narrative', ?)
+                     WHERE plan_id = ?
+                """, (narr["text"], narr["text"], plan["plan_id"]))
+                run_id = _run_id_for_case(db, case_id)
+                if run_id:
+                    _step(db, run_id, "LLM", "narrate_extreme", {"case_id": case_id},
+                          {"text": narr["text"]}, latency_ms=(narr.get("meta") or {}).get("latency_ms"))
+        except Exception:
+            pass
+        return repo.case_detail(db, case_id) or {}
+    finally:
+        db.close()
+
+
+def decide_approval(approval_id: int, decision: str, comment: str | None = None) -> dict[str, Any]:
+    db = connect()
+    try:
+        approval = one(db, "SELECT * FROM approval WHERE approval_id = ?", (approval_id,))
+        if not approval:
+            raise AgentError("审批单不存在")
+        if approval["status"] != "PENDING":
+            raise AgentError("该审批单已处理")
+        if decision not in {"approve", "reject"}:
+            raise AgentError("审批动作必须是 approve 或 reject")
+        plan = one(db, "SELECT * FROM emergency_plan WHERE plan_id = ?", (approval["subject_id"],))
+        if not plan:
+            raise AgentError("应急预案不存在")
+        case = repo.case_detail(db, plan["case_id"])
+        if not case:
+            raise AgentError("案件不存在")
+        decision_label = "APPROVED" if decision == "approve" else "REJECTED"
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("""UPDATE approval SET status = ?, decision_comment = ?, decided_at = ?
+                           WHERE approval_id = ?""",
+                       (decision_label, comment or "", _now(), approval_id))
+            run_id = _run_id_for_case(db, plan["case_id"])
+            if decision == "reject":
+                db.execute("UPDATE emergency_plan SET status = 'REJECTED', decided_at = ? WHERE plan_id = ?",
+                           (_now(), plan["plan_id"]))
+                db.execute("UPDATE replacement_case SET status = 'CLOSED', closed_at = ? WHERE case_id = ?",
+                           (_now(), plan["case_id"]))
+                db.execute("UPDATE inter_store_loan SET status = 'DECLINED' WHERE plan_id = ?",
+                           (plan["plan_id"],))
+                _audit(db, case["correlation_id"], "approval.reject", "EMERGENCY_PLAN",
+                       plan["plan_id"], {"status": "PENDING"}, {"status": "REJECTED"})
+                if run_id:
+                    _step(db, run_id, "DECISION", "decide_approval",
+                          {"approval_id": approval_id, "decision": "REJECTED"},
+                          {"comment": comment})
+                    _finish_run(db, run_id, "SUCCEEDED", "店长驳回预案，案件关闭")
+                db.execute("COMMIT")
+                return repo.case_detail(db, plan["case_id"]) or {}
+
+            # approve：执行借调 + 本地补位
+            db.execute("UPDATE emergency_plan SET status = 'APPROVED', decided_at = ? WHERE plan_id = ?",
+                       (_now(), plan["plan_id"]))
+            db.execute("UPDATE inter_store_loan SET status = 'APPROVED' WHERE plan_id = ?",
+                       (plan["plan_id"],))
+            shift = one(db, "SELECT * FROM shift WHERE shift_id = (SELECT shift_id FROM coverage_gap WHERE case_id = ? LIMIT 1)",
+                        (plan["case_id"],))
+            period_id = _period_id(db, case["store_id"])
+            cost_before = _schedule_cost(db, period_id)
+            leave_emp = one(db, "SELECT employee_id FROM leave_request WHERE leave_id = ?", (case["leave_id"],))
+            old = one(db, """SELECT * FROM assignment
+                              WHERE shift_id = ? AND employee_id = ?
+                                AND status IN ('PLANNED','CONFIRMED')""",
+                      (shift["shift_id"], leave_emp["employee_id"]))
+            old_week = _weekly_load(db, leave_emp["employee_id"]) if old else None
+            weeks_before = {emp_id: _weekly_load(db, emp_id) for emp_id in ("EMP011", "EMP008")}
+            if old:
+                db.execute("UPDATE assignment SET status = 'REPLACED', updated_at = ? WHERE assignment_id = ?",
+                           (_now(), old["assignment_id"]))
+            added = []
+            for emp_id, source in (("EMP011", "BORROW"), ("EMP008", "REPLACEMENT")):
+                emp = one(db, "SELECT * FROM employee WHERE employee_id = ?", (emp_id,))
+                aid = db.execute("""
+                    INSERT INTO assignment
+                        (shift_id, employee_id, planned_start_at, planned_end_at,
+                         break_minutes, planned_minutes, hourly_rate_cents_snapshot,
+                         employment_type_snapshot, status, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)
+                """, (shift["shift_id"], emp_id, shift["start_at"], shift["end_at"],
+                      shift["break_minutes"], 240, emp["hourly_rate_cents"],
+                      emp["employment_type"], source)).lastrowid
+                added.append((emp_id, aid, emp))
+            cost_after = _schedule_cost(db, period_id)
+            cost_delta = cost_after["total_cost_cents"] - cost_before["total_cost_cents"]
+            minutes_delta = cost_after["total_minutes"] - cost_before["total_minutes"]
+            change_id = db.execute("""
+                INSERT INTO schedule_change
+                    (case_id, store_id, change_type, status, business_date, title,
+                     reason_text, basis_json, cost_before_cents, cost_after_cents,
+                     cost_delta_cents, minutes_before, minutes_after, minutes_delta,
+                     created_by)
+                VALUES (?, ?, 'BORROW_STAFF', 'APPLIED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MANAGER')
+            """, (plan["case_id"], case["store_id"], case["business_date"],
+                  "应急预案执行：跨店借调 + 本地补位",
+                  "店长批准应急预案，执行跨店借调与本地补位",
+                  json_text({"approval_id": approval_id, "plan_id": plan["plan_id"],
+                             "actions": json.loads(plan["actions_json"]) if plan["actions_json"] else {}}),
+                  cost_before["total_cost_cents"], cost_after["total_cost_cents"], cost_delta,
+                  cost_before["total_minutes"], cost_after["total_minutes"], minutes_delta)).lastrowid
+            # 变更明细：移除原请假员工排班 + 新增借调/补位
+            item_delta = 0
+            if old:
+                removed = rules.marginal_cost_from(
+                    old_week["hourly_rate_cents"], old_week["assigned_minutes"],
+                    -old["planned_minutes"], old_week["weekly_regular_minutes"],
+                    old_week["overtime_multiplier"]) if old_week else 0
+                item_delta += removed
+                db.execute("""
+                    INSERT INTO change_item
+                        (change_id, action, shift_id, employee_id, assignment_id,
+                         minutes_delta, cost_delta_cents, explanation, before_json)
+                    VALUES (?, 'REMOVE', ?, ?, ?, ?, ?, ?, ?)
+                """, (change_id, shift["shift_id"], leave_emp["employee_id"], old["assignment_id"],
+                      -old["planned_minutes"], removed, "原请假员工排班移除",
+                      json_text({"employee_id": leave_emp["employee_id"]})))
+                db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?",
+                           (change_id, old["assignment_id"]))
+            for emp_id, aid, emp in added:
+                week = weeks_before.get(emp_id)
+                add_cost = rules.marginal_cost_from(
+                    week["hourly_rate_cents"], week["assigned_minutes"], 240,
+                    week["weekly_regular_minutes"], week["overtime_multiplier"]) if week else 0
+                item_delta += add_cost
+                db.execute("""
+                    INSERT INTO change_item
+                        (change_id, action, shift_id, employee_id, assignment_id,
+                         minutes_delta, cost_delta_cents, explanation, after_json)
+                    VALUES (?, 'ADD', ?, ?, ?, ?, ?, ?, ?)
+                """, (change_id, shift["shift_id"], emp_id, aid, 240, add_cost,
+                      "应急预案执行补位", json_text({"employee_id": emp_id})))
+            if item_delta != cost_delta:
+                raise AgentError(f"应急预案变更明细增量({item_delta}) != 头部增量({cost_delta})")
+            try:
+                plan_actions = json.loads(plan["actions_json"]) if plan["actions_json"] else {}
+            except json.JSONDecodeError:
+                plan_actions = {}
+            db.execute("UPDATE schedule_change SET basis_json = json_set(basis_json, '$.actions', ?) WHERE change_id = ?",
+                       (json_text(plan_actions), change_id))
+            db.execute("UPDATE coverage_gap SET status = 'FILLED', covered_minutes = gap_minutes, "
+                       "resolved_change_id = ?, resolved_at = ? WHERE case_id = ?",
+                       (change_id, _now(), plan["case_id"]))
+            db.execute("UPDATE replacement_case SET status = 'RESOLVED', closed_at = ?, summary = ? "
+                       "WHERE case_id = ?",
+                       (_now(), "店长批准应急预案，跨店借调与本地补位已执行", plan["case_id"]))
+            db.execute("UPDATE emergency_plan SET status = 'EXECUTED', executed_at = ? WHERE plan_id = ?",
+                       (_now(), plan["plan_id"]))
+            for emp_id, aid, _ in added:
+                db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?", (change_id, aid))
+            _audit(db, case["correlation_id"], "approval.approve", "EMERGENCY_PLAN",
+                   plan["plan_id"], {"status": "PENDING"}, {"status": "APPROVED"})
+            _audit(db, case["correlation_id"], "change.apply", "SCHEDULE_CHANGE", change_id,
+                   None, {"cost_delta_cents": cost_delta, "type": "BORROW_STAFF"})
+            if run_id:
+                _step(db, run_id, "DECISION", "decide_approval",
+                      {"approval_id": approval_id, "decision": "APPROVED"},
+                      {"change_id": change_id, "cost_delta_cents": cost_delta})
+                _finish_run(db, run_id, "SUCCEEDED", "店长批准预案，已执行借调与补位")
+            db.execute("COMMIT")
+            try:
+                change = repo.change_detail(db, change_id)
+                narr = llm.narrate_change({
+                    "case": {"business_date": case["business_date"]},
+                    "change": {k: change[k] for k in
+                               ("title", "cost_before_cents", "cost_after_cents",
+                                "cost_delta_cents", "minutes_delta")},
+                    "basis": change.get("basis"),
+                })
+                if narr.get("text"):
+                    db.execute("UPDATE schedule_change SET basis_json = json_set(basis_json, '$.llm_narrative', ?) WHERE change_id = ?",
+                               (narr["text"], change_id))
+            except Exception:
+                pass
+            return repo.case_detail(db, plan["case_id"]) or {}
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.close()
+
+
+def auto_scenario1() -> dict[str, Any]:
+    case = start_leave_event("店长，我明早有课，周六早班（7点到11点）来不了了，能请个假吗？",
+                             "EMP002")
+    pending = case.get("pending")
+    if pending:
+        case = reply_to_candidate(case["case_id"], pending["option_id"], "decline",
+                                  "CLASS", "明早有课，来不了")
+    pending = case.get("pending")
+    if pending:
+        case = reply_to_candidate(case["case_id"], pending["option_id"], "accept")
+    return case

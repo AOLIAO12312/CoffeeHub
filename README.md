@@ -1,4 +1,157 @@
-# 赛题三：连锁咖啡店【突发请假与动态排班】智能体
+# CoffeeHub ☕ 连锁咖啡店动态排班智能体
+
+面向赛题三「连锁咖啡店突发请假与动态排班智能体」的可运行 Demo：
+**事件触发 → 缺口识别 → 多约束候选筛选 → 模拟协商 → 排班变更单 / 极端缺人兜底审批**。
+
+- Web UI：FastAPI + Jinja2 + 原生 JS，单页排班指挥台；**点击「本周人力概览」任意一天可切换当天班次看板**
+- 智能体：DeepSeek API（OpenAI 兼容）负责自然语言解析与变更解释
+- 工具层：Python 确定性代码校验技能、证书、排班冲突、周/日工时、休息间隔、成本
+- 数据层：SQLite（28 表 + 6 视图，含审计、规则评估、Agent 轨迹）
+- 演示：一条命令启动，内置三类场景；员工同意/拒绝可在页面按钮模拟
+
+![CoffeeHub 总览](docs/screenshots/overview.png)
+
+## 快速开始
+
+```bash
+cd CoffeeHub
+# Python 3.10+
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 配置 DeepSeek（不提交到仓库）
+copy .env.example .env
+# 编辑 .env，填入 DEEPSEEK_API_KEY
+
+.venv\Scripts\python.exe run.py --reset
+# 打开 http://127.0.0.1:8000
+```
+
+Linux/macOS 使用 `source .venv/bin/activate` 或 `.venv/bin/python`。
+
+> 没有 API Key 也能演示：系统自动降级为规则解析，工具层校验、排班与变更单完全可用；配置 Key 后，事件解析与变更说明会调用 `deepseek-chat`。
+
+## 演示场景
+
+页面右侧「智能体事件台」内置三个演示入口（均会重置数据库，保证可重复演示）：
+
+| 场景 | 操作 | 观察点 |
+| --- | --- | --- |
+| ① 首选拒绝 → 顺延 | 点击「一键演示：首选拒绝 → 顺延」 | EMP008 以课程冲突拒绝，系统按顺位自动联系 EMP009 并接受；生成变更单：总工时不变，周成本 +¥68（4h 加班倍率） |
+| ② 合规红线拦截 | 点击「演示：合规红线拦截」 | 触发 EMP002 请假后，展开“被合规拦截的候选”；EMP003 本周已排 46h，+4h=50h > 48h 上限，被 `R-LABOR-WEEKLY-CAP` 拦截并保留可复算快照 |
+| ③ 极端缺人转审批 | 点击「演示：极端缺人转审批」 | EMP001、EMP009 同时请假，本地无合规资深咖啡师；生成跨店借调 + 本地补位 + 简化菜单预案，店长审批后执行，变更单与成本对比落库 |
+| ④ 中午收银请假 | 点击「演示：中午收银请假」 | EMP010 郑爽周六中午（MIDDAY 11:00-15:00）请假，午间收银最低配置从 1 降到 0；候选 EMP007 周杰补位，验证“非早高峰班次”的缺口识别 |
+
+![EMP010 中午请假](docs/screenshots/emp010-midday-gap.png)
+
+手动流程：
+
+1. 选择请假员工（可选）并输入员工消息；
+2. 点击「触发请假事件」→ LLM 解析、生成缺口与候选排序、自动通知第 1 顺位；
+3. 在待回复卡片选择「模拟：同意顶班」或「模拟：拒绝」（可带拒绝原因）；
+4. 同意后自动生成《排班变更单》，展示前后成本、工时、调整依据与规则校验；拒绝则自动顺延。
+
+![场景一变更单](docs/screenshots/scenario1-change-order.png)
+![场景三应急预案](docs/screenshots/scenario3-emergency-plan.png)
+
+## 系统架构
+
+```text
+浏览器 (templates/index.html + static/app.js)
+        │  JSON API
+FastAPI (coffeehub/api.py)
+        │
+Agent 编排 (coffeehub/agent.py)
+  ├─ LLM 解析/解释 (coffeehub/llm.py, DeepSeek)
+  ├─ 工具层硬约束 (coffeehub/rules.py + repo.py)
+  └─ SQLite 事务 (coffeehub/db.py)
+        │
+28 表 + 6 视图 (coffeehub/sql/schema.sql)
+```
+
+关键设计：
+
+- **LLM 不做硬约束判断**：LLM 只负责把自然语言转成结构化事件、把结果解释给店长；排班是否合规由 `rules.py` 的 SQL/Python 校验，数据库写 `rule_evaluation` 证据。
+- **每个候选都留证**：`candidate_option` 同时保存 `ELIGIBLE` 与 `BLOCKED`；被拦截候选带规则码、原因、工时快照，页面可展开查看。
+- **变更可复核**：`schedule_change` 头部成本/工时恒等式 + `change_item` 明细增量；校验“明细之和 = 头部增量”。
+- **极端缺人不硬排**：无合规解时不写违规排班，生成 `emergency_plan` + `approval` + `inter_store_loan`，审批后才执行。
+- **全链路追溯**：`correlation_id` 串联事件、案件、缺口、协商、变更、审计；`agent_run/agent_step` 保存工具轨迹。
+
+## 目录
+
+```text
+CoffeeHub/
+├── run.py                       # 启动入口
+├── requirements.txt
+├── .env.example                 # DeepSeek 配置模板（.env 已 gitignore）
+├── coffeehub/
+│   ├── config.py                # 配置、时区、演示日期
+│   ├── db.py                    # SQLite 连接与初始化
+│   ├── repo.py                  # 只读查询 / 看板数据
+│   ├── rules.py                 # 候选硬过滤、评分、边际成本
+│   ├── llm.py                   # DeepSeek 客户端（解析/解释）
+│   ├── agent.py                 # 事件编排、协商、变更、兜底审批
+│   ├── api.py                   # FastAPI 路由
+│   └── sql/                     # schema.sql + seed.sql
+├── templates/index.html
+├── static/                      # app.js / style.css / favicon
+├── tests/
+│   ├── test_agent_flow.py       # 无浏览器回归测试
+│   └── ui_smoke.py              # Playwright 页面冒烟测试（可选）
+└── docs/screenshots/
+```
+
+## 主要 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/state` | 看板 + 最近案件 + LLM 状态 |
+| GET | `/api/cases/{id}` | 案件详情（候选、协商、变更、预案） |
+| POST | `/api/events` | 触发请假事件（LLM 解析 + 全流程） |
+| POST | `/api/cases/{id}/reply` | 模拟员工同意 / 拒绝 |
+| POST | `/api/demo/scenario1` | 场景一：先拒后接 |
+| POST | `/api/demo/extreme` | 场景三：极端缺人 + 预案 |
+| POST | `/api/approvals/{id}/decide` | 店长审批并执行预案 |
+| POST | `/api/reset` | 重置演示数据库 |
+| POST | `/api/llm/check` | 测试 DeepSeek 连通性 |
+
+## DeepSeek 配置
+
+`.env`（已被 `.gitignore` 忽略，不会提交）：
+
+```env
+DEEPSEEK_API_KEY=你的 Key
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
+LLM_ENABLED=true
+LLM_TIMEOUT_SECONDS=40
+```
+
+- 调用失败 / 未配置 Key 时自动使用规则解析兜底，并在页面标注“规则兜底解析”。
+- 请求直连 `api.deepseek.com`；如网络环境需要代理，可设置 `HTTPS_PROXY` 环境变量。
+- 解析结果会写入 `change_event.payload_json`，包含来源、模型、耗时、置信度，便于审计。
+
+## 测试
+
+```bash
+# 无浏览器回归：请假 → 拒绝 → 顺延 → 同意 → 变更单；极端场景 → 审批 → 执行
+.venv\Scripts\python.exe -m pytest -q
+
+# 页面端到端（需先启动 run.py；使用本机 Chrome）
+.venv\Scripts\python.exe tests\ui_smoke.py
+```
+
+## 已知边界
+
+- 演示周固定为 2026-11-23 ~ 2026-11-29（种子数据），单时区 `Asia/Shanghai`；
+- 演示数据库为单机 SQLite，没有登录/权限系统；生产需替换为 PostgreSQL + RLS；
+- 员工回复由页面按钮模拟，未接真实 IM；排班变更不接薪资系统；
+- 部分请假按“与班次有交集即整段不在岗”演示口径，精确到小时可作为后续扩展。
+
+---
+
+## 附：赛题原文（保留）
+
+### 赛题三：连锁咖啡店【突发请假与动态排班】智能体
 
 深圳河套学院秋令营实训赛题 | 出题单位：商汤科技
 

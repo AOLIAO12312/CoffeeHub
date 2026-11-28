@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CoffeeHub · 动态排班智能体</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">☕</div>
+      <div>
+        <h1>CoffeeHub <span>排班指挥台</span></h1>
+        <p class="muted" id="store-line">深圳南山科技园店 · 2026-11-23 ~ 11-29</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="llm-pill" id="llm-pill" title="DeepSeek 连接状态">
+        <span class="dot"></span><span id="llm-label">DeepSeek</span>
+      </div>
+      <button class="btn ghost" id="btn-check-llm">测试 LLM</button>
+      <button class="btn ghost" id="btn-reset">重置演示数据</button>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+
+  <main class="layout">
+    <section class="panel schedule-panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="shift-board-title">周六 · 11 月 28 日班次看板</h2>
+          <p class="muted" id="shift-board-hint">点击下方周视图任意一天，切换查看当天班次</p>
+        </div>
+        <span class="badge badge-soft" id="shift-date-badge">2026-11-28</span>
+      </div>
+      <div class="shift-grid" id="shift-grid"></div>
+
+      <div class="panel-subhead">
+        <h3>本周人力概览</h3>
+        <span class="muted">周一至周六 · 已发布</span>
+      </div>
+      <div class="week-grid" id="week-grid"></div>
+
+      <div class="panel-subhead">
+        <h3>员工周工时与成本</h3>
+        <span class="muted">按员工跨门店合计 · 上限 48h / 24h</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="employee-table"></table>
+      </div>
+    </section>
+
+    <aside class="panel agent-panel">
+      <div class="panel-head">
+        <div>
+          <h2>智能体事件台</h2>
+          <p class="muted">LLM 解析事件 · 工具层硬约束校验 · 人工可介入</p>
+        </div>
+        <span class="badge badge-soft" id="agent-status-badge">待命</span>
+      </div>
+
+      <div class="agent-form" id="agent-form">
+        <label class="field-label" for="employee-select">请假员工（可选提示）</label>
+        <select id="employee-select" class="select"></select>
+        <label class="field-label" for="event-text">员工消息 / 店长触发事件</label>
+        <textarea id="event-text" rows="3">店长，我明早有课，周六早班（7点到11点）来不了了，能请个假吗？</textarea>
+        <button class="btn primary block" id="btn-trigger">⚡ 触发请假事件</button>
+        <div class="preset-row">
+          <button class="chip" data-preset="scenario1">一键演示：首选拒绝 → 顺延</button>
+          <button class="chip" data-preset="scenario2">演示：合规红线拦截</button>
+          <button class="chip" data-preset="scenario3">演示：极端缺人转审批</button>
+          <button class="chip" data-preset="emp010">演示：中午收银请假</button>
+        </div>
+      </div>
+
+      <div class="agent-workspace" id="agent-workspace">
+        <div class="empty-state" id="empty-state">
+          <div class="empty-icon">🫖</div>
+          <p>还没有正在处理的事件</p>
+          <p class="muted">输入员工消息触发，或点击上方演示场景。</p>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <section class="lower-grid">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>合规规则库</h2>
+        <span class="muted">工具层按规则码校验并留痕</span>
+      </div>
+      <div class="rules" id="rules"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>审计日志</h2>
+        <span class="muted">correlation_id 串联一次完整处理</span>
+      </div>
+      <div class="audit" id="audit"></div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>CoffeeHub Demo · 赛题三「连锁咖啡店突发请假与动态排班智能体」</span>
+    <span>硬约束由工具层校验，LLM 负责理解与解释 · 所有写库操作可审计</span>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

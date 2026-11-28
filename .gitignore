@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment variables / secrets
+.env
+.env.*
+!.env.example
+
+# Demo runtime artifacts
+data/*.db
+data/*.db-wal
+data/*.db-shm
+server.out.log
+server.err.log
+*.log
+ui-smoke-*.png
+
+# IDE / editor
+.idea/
+.vscode/
+.claude/settings.local.json
+*.swp
+.DS_Store
+Thumbs.db

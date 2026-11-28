@@ -1,0 +1,102 @@
+"""无浏览器的智能体主链路回归测试（LLM 降级为规则解析，保证离线可跑）。"""
+from __future__ import annotations
+
+import os
+
+os.environ["LLM_ENABLED"] = "false"
+
+from coffeehub import agent, db, repo  # noqa: E402
+
+
+def _reset():
+    db.init_db(reset=True)
+    conn = db.connect()
+    try:
+        return repo.dashboard(conn)
+    finally:
+        conn.close()
+
+
+def test_scenario1_decline_then_accept():
+    _reset()
+    case = agent.start_leave_event(
+        "店长，我明早有课，周六早班（7点到11点）来不了了，能请个假吗？",
+        "EMP002",
+    )
+    assert case["status"] == "NEGOTIATING"
+    assert case["pending"]["employee_name"] == "孙丽"
+
+    blocked = {o["employee_id"]: o for o in case["candidates"]}
+    assert blocked["EMP003"]["eligibility"] == "BLOCKED"
+    assert blocked["EMP003"]["blocked_rule_code"] == "R-LABOR-WEEKLY-CAP"
+
+    pending = case["pending"]
+    case = agent.reply_to_candidate(case["case_id"], pending["option_id"], "decline",
+                                    "CLASS", "明早有课，来不了")
+    assert case["pending"]["employee_name"] == "吴强"
+
+    pending = case["pending"]
+    case = agent.reply_to_candidate(case["case_id"], pending["option_id"], "accept")
+    assert case["status"] == "RESOLVED"
+    assert case["change"]["cost_delta_cents"] == 6800
+    assert all(g["status"] == "FILLED" for g in case["gaps"])
+
+    conn = db.connect()
+    try:
+        coverage = repo.dashboard(conn)["shifts"][0]["gap_count"]
+    finally:
+        conn.close()
+    assert coverage == 0
+
+
+def test_scenario3_emergency_and_approval():
+    _reset()
+    case = agent.start_extreme_scenario()
+    assert case["status"] == "ESCALATED"
+    assert case["plan"]["status"] == "PENDING_APPROVAL"
+    assert case["plan"]["approval"]["status"] == "PENDING"
+    assert case["plan"]["loans"][0]["employee_id"] == "EMP011"
+
+    approval_id = case["plan"]["approval"]["approval_id"]
+    case = agent.decide_approval(approval_id, "approve", "同意，优先保障早高峰")
+    assert case["status"] == "RESOLVED"
+    assert case["plan"]["status"] == "EXECUTED"
+    assert case["change"]["cost_delta_cents"] == 2000
+    assert all(g["status"] == "FILLED" for g in case["gaps"])
+
+
+def test_emp010_midday_leave_creates_cashier_gap():
+    """EMP010 郑爽周六中午请假：午间配置了 1 名收银，应该产生收银缺口并找到 EMP007。"""
+    _reset()
+    case = agent.start_leave_event("店长，我周六中午能请个假吗？", "EMP010")
+    assert case["status"] == "NEGOTIATING"
+    assert len(case["gaps"]) == 1
+    assert case["gaps"][0]["role_label"] == "收银点单"
+    assert case["pending"]["employee_name"] == "周杰"
+
+    pending = case["pending"]
+    case = agent.reply_to_candidate(case["case_id"], pending["option_id"], "accept")
+    assert case["status"] == "RESOLVED"
+    assert case["change"]["cost_delta_cents"] == 16000
+    assert [i["employee_id"] for i in case["change"]["items"]] == ["EMP010", "EMP007"]
+
+
+def test_no_gap_leave_is_still_recorded():
+    """请假不影响最低配置时，不应 400 丢弃事件；应记录请假并给出‘无需补位’原因。"""
+    _reset()
+    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP010")
+    assert case["status"] == "RESOLVED"
+    assert case["gaps"] == []
+    assert "无需补位" in (case["summary"] or "")
+
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) AS c FROM change_event").fetchone()["c"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM leave_request").fetchone()["c"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM replacement_case").fetchone()["c"] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) AS c FROM audit_log WHERE action = 'case.no_action'"
+        ).fetchone()["c"] == 1
+    finally:
+        conn.close()
+
