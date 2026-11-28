@@ -343,6 +343,7 @@
         summary = `缺口 ${(out.gaps || []).length} 个：` + (out.gaps || []).map((g) => `${g.role}缺${g.missing}`).join("，");
       } else if (s.tool_name === "rank_candidates") {
         summary = `落库候选 ${out.options ?? "?"} 条，合规候选 ${out.eligible ?? "?"} 人`;
+        if (out.optimized_plans !== undefined) summary += `，求解方案 ${out.optimized_plans} 个`;
       } else if (s.tool_name === "notify_candidate") {
         summary = `${out.employee_id || ""} 通知已发送（第 ${out.negotiation_id || "?"} 轮）`;
       } else if (s.tool_name === "record_reply") {
@@ -406,22 +407,25 @@
       return `${gap ? `<div class="muted tiny" style="margin-top:6px">缺口：${esc(gap.role_label)} × ${gap.gap_count}</div>` : ""}
         <div class="candidate-list">${cards}</div>${blockedHtml}`;
     }).join("");
-    return `<div class="case-section"><div class="section-title"><h3>候补排序与合规证据</h3><span class="muted">优先联系合规候选，拦截也有据可查</span></div>${blocks}</div>`;
+    return `<div class="case-section"><div class="section-title"><h3>替班方案与合规证据</h3><span class="muted">按方案顺位联系候补</span></div>${blocks}</div>`;
   }
 
   function renderCandidate(o, gap) {
     const scores = o.score_detail?.scores || {};
+    const solver = o.score_detail?.solver;
+    const estimate = solver ? ` · 预计净变化 ${money(solver.net_cost_delta_cents)}` : "";
+    const method = solver ? (solver.method === "cp_sat" ? " · CP-SAT" : " · 规则排序") : "";
     const bars = DIMS.map(([key, label]) => {
       const value = Number(scores[key] || 0);
       return `<div class="score-bar">${label}<div class="track"><i style="width:${Math.min(100, value / 25 * 100)}%"></i></div></div>`;
     }).join("");
     return `<div class="candidate ${o.eligibility === "ELIGIBLE" ? "eligible" : "blocked"}">
       <div class="cand-top">
-        <div><span class="cand-name">${esc(o.name)}</span> <span class="cand-sub">${esc(o.employee_id)} · ${o.employment_type === "PART_TIME" ? "兼职" : "全职"} · 第 ${o.rank_no} 顺位</span></div>
+        <div><span class="cand-name">${esc(o.name)}</span> <span class="cand-sub">${esc(o.employee_id)} · ${o.employment_type === "PART_TIME" ? "兼职" : "全职"} · 第 ${o.rank_no} 顺位${method}</span></div>
         <span class="cand-score">${Number(o.total_score || 0).toFixed(1)}</span>
       </div>
       <div class="cand-reason">${esc(o.reason_text || "")}</div>
-      <div class="cand-reason">边际成本 ${money(o.cost_estimate_cents)}${o.coverage_minutes ? ` · 覆盖 ${o.coverage_minutes}min` : ""}</div>
+      <div class="cand-reason">边际成本 ${money(o.cost_estimate_cents)}${estimate}${o.coverage_minutes ? ` · 覆盖 ${o.coverage_minutes}min` : ""}</div>
       <div class="score-bars">${bars}</div>
     </div>`;
   }
@@ -484,6 +488,7 @@
     (actions.borrow_employees || []).forEach((id) => rows.push(`跨店借调：${id}（从福田中心店支援）`));
     (actions.local_backfill || []).forEach((x) => rows.push(`本地补位：${x.employee_id}（缺口 #${x.gap_id}）`));
     (actions.menu_simplify || []).forEach((x) => rows.push(`供应降级：${x}`));
+    if (actions.manual_review && actions.note) rows.push(actions.note);
     if (!rows.length) rows.push(JSON.stringify(actions));
     const shortage = (plan.shortage || []).map((s) => `${s.role_label} 缺 ${s.missing} 人`).join("，");
     return `
@@ -498,7 +503,7 @@
         ${pending ? `
           <div class="muted tiny">店长审批：${esc(approval.approver_role || "STORE_MANAGER")} · PENDING</div>
           <div class="approval-row">
-            <button class="btn green" data-action="approve" data-approval="${approval.approval_id}">✓ 批准并执行</button>
+            <button class="btn green" data-action="approve" data-approval="${approval.approval_id}">${(plan.loans || []).length ? "✓ 批准并执行" : "✓ 确认人工处理"}</button>
             <button class="btn ghost" data-action="reject" data-approval="${approval.approval_id}">✕ 驳回</button>
           </div>` : `<div class="muted tiny">审批状态：${esc(approval.status || plan.status)} ${approval.decision_comment ? `· ${esc(approval.decision_comment)}` : ""}</div>`}
       </div>`;
@@ -576,7 +581,7 @@
   }
 
   async function decide(approvalId, decision) {
-    setBusy(true, decision === "approve" ? "执行应急预案，更新排班…" : "记录审批结果…");
+    setBusy(true, "记录审批结果…");
     try {
       const res = await api(`/api/approvals/${approvalId}/decide`, "POST", {
         decision,
@@ -584,7 +589,8 @@
       });
       state.data = res.state;
       render(res.state);
-      toast(decision === "approve" ? "预案已批准并执行" : "已驳回预案");
+      toast(decision === "reject" ? "已驳回预案" :
+        res.case?.plan?.status === "EXECUTED" ? "预案已批准并执行" : "已记录审批，等待人工协调");
     } catch (err) {
       toast(err.message, true);
     } finally {

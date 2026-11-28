@@ -63,6 +63,7 @@ FastAPI (coffeehub/api.py)
 Agent 编排 (coffeehub/agent.py)
   ├─ LLM 解析/解释 (coffeehub/llm.py, DeepSeek)
   ├─ 工具层硬约束 (coffeehub/rules.py + repo.py)
+  ├─ 多方案求解 (coffeehub/solver_adapter.py + solver.py + solver_ir.py)
   └─ SQLite 事务 (coffeehub/db.py)
         │
 28 表 + 6 视图 (coffeehub/sql/schema.sql)
@@ -88,6 +89,8 @@ CoffeeHub/
 │   ├── db.py                    # SQLite 连接与初始化
 │   ├── repo.py                  # 只读查询 / 看板数据
 │   ├── rules.py                 # 候选硬过滤、评分、边际成本
+│   ├── solver_adapter.py        # 将整段替班映射到求解器并生成多方案
+│   ├── solver.py / solver_ir.py  # CP-SAT 模型与受限表达式
 │   ├── llm.py                   # DeepSeek 客户端（解析/解释）
 │   ├── agent.py                 # 事件编排、协商、变更、兜底审批
 │   ├── api.py                   # FastAPI 路由
@@ -129,6 +132,14 @@ LLM_TIMEOUT_SECONDS=40
 - 调用失败 / 未配置 Key 时自动使用规则解析兜底，并在页面标注“规则兜底解析”。
 - 请求直连 `api.deepseek.com`；如网络环境需要代理，可设置 `HTTPS_PROXY` 环境变量。
 - 解析结果会写入 `change_event.payload_json`，包含来源、模型、耗时、置信度，便于审计。
+
+## 多方案求解
+
+请假产生一个单人缺口时，系统先按数据库里的技能、证书有效期、班次冲突、工时与休息规则筛选候补。CP-SAT 每次选一名可以覆盖整段班次的员工，排除已返回的候补后继续求解。顺位依照框架现有配置，先比较综合分，再比较替班边际成本，最后按员工 ID 决定同分顺序。
+
+案件详情的 `candidates[].score_detail.solver` 包含排序来源、求解状态和预计成本净变化。页面在「替班方案与合规证据」展示各方案，候补拒绝后按顺位联系下一人。确认时重新核对当前缺口与候补资格。需要多人或多项缺口联合补位的普通案件转店长协调，确认人工处理后保留缺口。内置跨店借调演示仍按审批执行。
+
+独立 Python 接口可调用 `coffeehub.solver.solve_alternatives(request, max_plans=3)`，Agent 增量请求可调用 `solve_agent_alternatives(request, payload, max_plans=3)`。默认按新增替班人员组合区分方案，传 `distinct_by="assignments"` 可区分每个具体时段的分配。各方案共享请求时限。
 
 ## 测试
 

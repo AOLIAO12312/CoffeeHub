@@ -256,8 +256,26 @@ def _detect_gaps(db, case_id: int, shift_id: int) -> list[dict[str, Any]]:
 
 def _persist_options(db, gap: dict[str, Any], weights: dict[str, float]) -> list[dict[str, Any]]:
     eligible, blocked = rules.evaluate_gap(db, gap["gap_id"], weights)
+    removed_cost = 0
+    if eligible and gap["gap_count"] == 1:
+        old = one(db, """
+            SELECT a.employee_id, a.planned_minutes
+              FROM coverage_gap g
+              JOIN replacement_case c ON c.case_id = g.case_id
+              JOIN leave_request l ON l.leave_id = c.leave_id
+              JOIN assignment a ON a.shift_id = g.shift_id AND a.employee_id = l.employee_id
+             WHERE g.gap_id = ? AND a.status IN ('PLANNED', 'CONFIRMED')
+             LIMIT 1
+        """, (gap["gap_id"],))
+        if old and (load := _weekly_load(db, old["employee_id"])):
+            removed_cost = rules.marginal_cost_from(
+                load["hourly_rate_cents"], load["assigned_minutes"], -old["planned_minutes"],
+                load["weekly_regular_minutes"], load["overtime_multiplier"],
+            )
     rows: list[dict[str, Any]] = []
     for rank, cand in enumerate(eligible, start=1):
+        if solver := cand["score_detail"].get("solver"):
+            solver["net_cost_delta_cents"] = removed_cost + cand["cost_estimate_cents"]
         reason = (f"技能/雇佣类型匹配；可用时间覆盖 {cand['local_start']}-{cand['local_end']}；"
                   f"周余量 {cand['weekly_cap_minutes'] - cand['weekly_minutes'] - cand['window_minutes']}min；"
                   f"边际成本 {cand['cost_estimate_cents'] / 100:.2f} 元")
@@ -514,7 +532,8 @@ def _escalate_case(db, case: dict[str, Any], gaps: list[dict[str, Any]],
     shortage = [{"gap_id": g["gap_id"], "role_label": g["role_label"],
                  "missing": g["gap_count"], "window_minutes": g["window_minutes"]} for g in gaps]
     actions = actions or {
-        "borrow_employees": ["EMP011"],
+        "manual_review": True,
+        "note": "由店长协调并确认补位人选。",
         "menu_simplify": ["暂停手冲与特调等复杂饮品", "仅保留美式/拿铁/卡布等标准出品"],
     }
     plan_id = db.execute("""
@@ -645,7 +664,9 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                 all_options.extend(_persist_options(db, gap, weights))
 
             pending = None
-            for gap in gaps:
+            single_replacement = len(gaps) == 1 and gaps[0]["gap_count"] == 1
+            if single_replacement:
+                gap = gaps[0]
                 first = one(db, """
                     SELECT o.*, e.name FROM candidate_option o
                       JOIN employee e ON e.employee_id = o.employee_id
@@ -659,13 +680,14 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                     pending = {"gap_id": gap["gap_id"], "option_id": first["option_id"],
                                "employee_id": first["employee_id"], "name": first["name"],
                                "negotiation_id": negotiation_id, "rank_no": first["rank_no"]}
-                    break
 
+            escalation_reason = ("本地无合规候选，转店长审批" if single_replacement
+                                 else "班次需协调多项缺口，转店长审批")
             if pending is None:
                 _escalate_case(db, {"case_id": case_id, "store_id": store["store_id"],
                                     "business_date": parsed["business_date"],
                                     "correlation_id": correlation, "event_id": event_id},
-                               gaps, "本地无合规候选，转店长审批")
+                               gaps, escalation_reason)
             else:
                 db.execute("UPDATE coverage_gap SET status = 'NEGOTIATING' WHERE gap_id = ?",
                            (pending["gap_id"],))
@@ -683,7 +705,9 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             _step(db, run_id, "TOOL_CALL", "rank_candidates",
                   {"gaps": [g["gap_id"] for g in gaps]},
                   {"options": len(all_options),
-                   "eligible": sum(1 for o in all_options if o.get("eligibility") == "ELIGIBLE")})
+                   "eligible": sum(1 for o in all_options if o.get("eligibility") == "ELIGIBLE"),
+                   "optimized_plans": sum(1 for o in all_options
+                                          if o.get("score_detail", {}).get("solver", {}).get("method") == "cp_sat")})
             if pending:
                 _step(db, run_id, "TOOL_CALL", "notify_candidate",
                       {"option_id": pending["option_id"], "employee_id": pending["employee_id"]},
@@ -692,7 +716,7 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             else:
                 _step(db, run_id, "DECISION", "escalate", {"gaps": gaps},
                       {"status": "NEED_APPROVAL"})
-                _finish_run(db, run_id, "NEED_APPROVAL", "本地无合规候选，已生成应急预案待店长审批")
+                _finish_run(db, run_id, "NEED_APPROVAL", escalation_reason)
             db.execute("UPDATE change_event SET status = 'PROCESSING' WHERE event_id = ?", (event_id,))
             db.execute("COMMIT")
         except Exception:
@@ -732,7 +756,27 @@ def reply_to_candidate(case_id: int, option_id: int, reply: str,
 
         db.execute("BEGIN IMMEDIATE")
         try:
+            sent = one(db, """
+                SELECT n.negotiation_id
+                  FROM negotiation n JOIN candidate_option o ON o.option_id = n.option_id
+                 WHERE n.negotiation_id = ? AND n.status = 'SENT' AND o.status = 'NOTIFIED'
+            """, (negotiation_id,))
+            if not sent:
+                raise AgentError("候补状态已变化，请刷新案件")
             if reply == "accept":
+                live_gaps = db.execute("""
+                    SELECT requirement_id, gap_count FROM v_shift_requirement_coverage
+                     WHERE shift_id = ? AND gap_count > 0
+                """, (gap["shift_id"],)).fetchall()
+                if [(g["requirement_id"], g["gap_count"]) for g in live_gaps] != [(gap["requirement_id"], 1)]:
+                    raise AgentError("班次缺口已变化，请重新评估后再确认")
+                fresh = next((row for row in rules.candidate_rows(db, gap["gap_id"])
+                              if row["employee_id"] == option["employee_id"]), None)
+                if fresh is None:
+                    raise AgentError("当前候补已不在可用员工名单中")
+                eligibility, _, block_reason = rules.judge_candidate(fresh)
+                if eligibility != "ELIGIBLE":
+                    raise AgentError(f"确认前合规复查未通过：{block_reason}")
                 db.execute("""
                     UPDATE negotiation
                        SET status = 'ACCEPTED', reply_text = ?, replied_at = ?
@@ -1005,9 +1049,12 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
         decision_label = "APPROVED" if decision == "approve" else "REJECTED"
         db.execute("BEGIN IMMEDIATE")
         try:
-            db.execute("""UPDATE approval SET status = ?, decision_comment = ?, decided_at = ?
-                           WHERE approval_id = ?""",
-                       (decision_label, comment or "", _now(), approval_id))
+            changed = db.execute("""
+                UPDATE approval SET status = ?, decision_comment = ?, decided_at = ?
+                 WHERE approval_id = ? AND status = 'PENDING'
+            """, (decision_label, comment or "", _now(), approval_id))
+            if changed.rowcount != 1:
+                raise AgentError("该审批单已处理")
             run_id = _run_id_for_case(db, plan["case_id"])
             if decision == "reject":
                 db.execute("UPDATE emergency_plan SET status = 'REJECTED', decided_at = ? WHERE plan_id = ?",
@@ -1023,6 +1070,22 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
                           {"approval_id": approval_id, "decision": "REJECTED"},
                           {"comment": comment})
                     _finish_run(db, run_id, "SUCCEEDED", "店长驳回预案，案件关闭")
+                db.execute("COMMIT")
+                return repo.case_detail(db, plan["case_id"]) or {}
+
+            if not one(db, "SELECT 1 FROM inter_store_loan WHERE plan_id = ? AND status = 'REQUESTED'",
+                       (plan["plan_id"],)):
+                summary = "已记录店长审批，等待人工协调补位"
+                db.execute("UPDATE emergency_plan SET status = 'APPROVED', decided_at = ? WHERE plan_id = ?",
+                           (_now(), plan["plan_id"]))
+                db.execute("UPDATE replacement_case SET summary = ? WHERE case_id = ?",
+                           (summary, plan["case_id"]))
+                _audit(db, case["correlation_id"], "approval.approve", "EMERGENCY_PLAN",
+                       plan["plan_id"], {"status": "PENDING"}, {"status": "APPROVED", "manual": True})
+                if run_id:
+                    _step(db, run_id, "DECISION", "decide_approval",
+                          {"approval_id": approval_id, "decision": "APPROVED"}, {"manual": True})
+                    _finish_run(db, run_id, "RUNNING", summary)
                 db.execute("COMMIT")
                 return repo.case_detail(db, plan["case_id"]) or {}
 

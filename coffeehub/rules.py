@@ -6,10 +6,11 @@ from datetime import datetime
 from typing import Any
 
 from . import config
+from .solver_adapter import rank_single_gap
 
 CANDIDATE_SQL = """
 WITH g AS (
-    SELECT gap.gap_id, gap.case_id, gap.gap_minutes,
+    SELECT gap.gap_id, gap.case_id, gap.gap_minutes, gap.gap_count,
            gap.window_start_at, gap.window_end_at,
            s.shift_id, s.store_id, s.business_date,
            sp.period_id, sp.week_start,
@@ -27,7 +28,7 @@ WITH g AS (
 cand AS (
     SELECT
         e.employee_id, e.name, e.employment_type, e.hourly_rate_cents,
-        g.gap_id, g.period_id, g.business_date, g.window_minutes,
+           g.gap_id, g.period_id, g.store_id, g.business_date, g.window_minutes, g.gap_count,
         g.window_start_at, g.window_end_at,
         strftime('%H:%M', g.window_start_at, '+8 hours') AS local_start,
         strftime('%H:%M', g.window_end_at,   '+8 hours') AS local_end,
@@ -247,7 +248,10 @@ def evaluate_gap(db, gap_id: int, weights: dict[str, float]) -> tuple[list[dict]
         row["total_score"] = total
         row["score_detail"] = detail
         row["cost_estimate_cents"] = cost
-    eligible.sort(key=lambda r: (-r["total_score"], r["cost_estimate_cents"], r["employee_id"]))
+    if eligible and eligible[0]["gap_count"] == 1:
+        eligible = rank_single_gap(eligible)
+    else:
+        eligible.sort(key=lambda r: (-r["total_score"], r["cost_estimate_cents"], r["employee_id"]))
 
     blocked = [r for r in rows if r["eligibility"] == "BLOCKED"]
     return eligible, blocked

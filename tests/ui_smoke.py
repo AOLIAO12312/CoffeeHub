@@ -53,6 +53,11 @@ def main() -> int:
         page.locator("#btn-trigger").click()
         page.wait_for_selector(".pending-card", timeout=60_000)
         print("pending card OK:", page.locator(".pending-name").inner_text())
+        plans = page.locator(".candidate-list .candidate.eligible")
+        assert plans.count() >= 2
+        assert "CP-SAT" in plans.first.inner_text()
+        assert "预计净变化" in plans.nth(1).inner_text()
+        print("multiple solver plans OK")
         page.locator("[data-action=reply][data-reply=decline]").click()
         page.wait_for_function(
             "document.querySelector('.pending-name')?.textContent?.includes('吴强')",
