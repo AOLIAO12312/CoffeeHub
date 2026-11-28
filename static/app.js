@@ -183,13 +183,27 @@
         const gap = Number(r.gap_count || 0);
         return `<span class="req ${gap ? "gap" : ""}">${esc(r.role_label)} ${r.covered_count}/${r.min_count}${gap ? ` · 缺${gap}` : ""}</span>`;
       }).join("");
-      const staff = (shift.assignments || []).map((a) => {
+      const renderStaff = (a, from, to, slotStart, slotEnd) => {
         const cls = a.employment_type === "PART_TIME" ? "pt" : "";
-        const src = a.on_leave ? "请假" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
-        return `<span class="staff ${cls} ${a.on_leave ? "on-leave" : ""} ${src === "顶班" ? "replacement" : src === "借调" ? "borrow" : ""}">
-          ${esc(a.name)} <span class="empid">${esc(a.employee_id)}</span>${src ? `<span class="src">${src}</span>` : ""}
+        const src = a.on_leave ? "请假" : a.source === "SPLIT" ? "接力" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
+        const partial = from !== slotStart || to !== slotEnd;
+        return `<span class="staff ${cls} ${a.on_leave ? "on-leave" : ""} ${src === "顶班" || src === "接力" ? "replacement" : src === "借调" ? "borrow" : ""}">
+          ${esc(a.name)} <span class="empid">${esc(a.employee_id)}</span>${src ? `<span class="src">${src}</span>` : ""}${partial ? `<span class="src">${shiftClock(from)}–${shiftClock(to)}</span>` : ""}
         </span>`;
-      }).join("") || `<span class="shift-empty">暂无排班</span>`;
+      };
+      const slots = [];
+      const shiftEnd = Date.parse(shift.end_at);
+      const assignments = (shift.assignments || []).map((entry) => ({
+        entry, from: Date.parse(entry.planned_start_at), to: Date.parse(entry.planned_end_at),
+      }));
+      for (let start = Date.parse(shift.start_at); start < shiftEnd; start += 3600000) {
+        const end = Math.min(start + 3600000, shiftEnd);
+        const staff = assignments.filter(({from, to}) => from < end && to > start)
+          .map(({entry, from, to}) => renderStaff(entry, Math.max(from, start), Math.min(to, end), start, end))
+          .join("");
+        slots.push(`<div class="shift-hour"><span class="time">${shiftClock(start)}–${shiftClock(end)}</span>
+          <div class="staff-chips">${staff || '<span class="muted tiny">暂无排班</span>'}</div></div>`);
+      }
       const gap = Number(shift.gap_count || 0);
       const hasRequirements = (shift.requirements || []).length > 0;
       const statusBadge = gap
@@ -204,10 +218,14 @@
             ${statusBadge}
           </div>
           <div class="req-list">${reqs || `<span class="muted tiny">未配置岗位需求</span>`}</div>
-          <div class="staff-chips">${staff}</div>
+          <div class="shift-hours">${slots.join("")}</div>
           ${gap ? `<div class="shift-gap-hint">⚠ 该班次低于最低配置，需触发补位</div>` : ""}
         </article>`;
     }).join("");
+  }
+
+  function shiftClock(timestamp) {
+    return new Date(timestamp + 8 * 3600000).toISOString().slice(11, 16);
   }
 
   function renderWeek(data) {
