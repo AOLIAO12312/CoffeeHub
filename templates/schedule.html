@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CoffeeHub · 周排班总览</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/schedule.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">☕</div>
+      <div>
+        <h1>CoffeeHub <span>周排班总览</span></h1>
+        <p class="muted" id="store-line">深圳南山科技园店 · 2026-11-23 ~ 11-29</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <a class="btn ghost" href="/">← 返回指挥台</a>
+      <a class="btn ghost" href="/events">📋 请假事件</a>
+      <button class="btn ghost" id="btn-refresh">刷新数据</button>
+    </div>
+  </header>
+
+  <section class="kpis schedule-kpis" id="kpis"></section>
+
+  <section class="panel schedule-overview">
+    <div class="panel-head schedule-head">
+      <div>
+        <h2 id="view-title">班次视角 · 整周排班</h2>
+        <p class="muted" id="view-subtitle">横向查看每一天各时段的排班与覆盖率</p>
+      </div>
+      <div class="view-tabs" role="tablist">
+        <button class="view-tab active" data-view="shift" role="tab">班次视角</button>
+        <button class="view-tab" data-view="employee" role="tab">员工视角</button>
+      </div>
+    </div>
+
+    <div class="schedule-legend">
+      <span><i class="dot ft"></i>全职</span>
+      <span><i class="dot pt"></i>兼职</span>
+      <span><i class="dot replacement"></i>顶班</span>
+      <span><i class="dot borrow"></i>借调</span>
+      <span><i class="dot leave"></i>请假中</span>
+      <span><i class="dot gap"></i>缺口班次</span>
+    </div>
+
+    <div id="shift-view" class="schedule-view"></div>
+    <div id="employee-view" class="schedule-view" hidden></div>
+  </section>
+
+  <footer class="footer">
+    <span>CoffeeHub Demo · 周排班总览</span>
+    <span>数据来源于 SQLite · 班次需求、排班、请假与变更实时反映</span>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+<script src="/static/schedule.js"></script>
+</body>
+</html>

@@ -46,9 +46,28 @@ def index(request: Request):
     return templates.TemplateResponse(request, "index.html", {"request": request})
 
 
+@app.get("/schedule", response_class=HTMLResponse)
+def schedule_page(request: Request):
+    return templates.TemplateResponse(request, "schedule.html", {"request": request})
+
+
+@app.get("/events", response_class=HTMLResponse)
+def events_page(request: Request):
+    return templates.TemplateResponse(request, "events.html", {"request": request})
+
+
 @app.get("/api/state")
 def api_state(case_id: int | None = None):
     return _state(case_id)
+
+
+@app.get("/api/events")
+def api_events():
+    conn = db.connect()
+    try:
+        return {"events": repo.events_overview(conn), "llm": llm.status()}
+    finally:
+        conn.close()
 
 
 @app.get("/api/cases/{case_id}")

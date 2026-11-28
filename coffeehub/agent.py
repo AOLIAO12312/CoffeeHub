@@ -399,10 +399,12 @@ def _offer_relay(db, case_id: int, gap: dict) -> dict | None:
         SELECT employee_id FROM candidate_option WHERE gap_id = ? AND status = 'DECLINED'
     """, (gap["gap_id"],))}
     shift = one(db, """
-        SELECT s.break_minutes FROM shift s JOIN coverage_gap g USING (shift_id) WHERE g.gap_id = ?
+        SELECT s.shift_id, s.break_minutes FROM shift s JOIN coverage_gap g USING (shift_id) WHERE g.gap_id = ?
     """, (gap["gap_id"],))
     if not shift or shift["break_minutes"]:
         return None
+    declined.update(row["employee_id"] for row in rules.candidate_rows(db, gap["gap_id"])
+                    if _reserved_elsewhere(db, row["employee_id"], shift["shift_id"], case_id))
     planned = relay.prepare(db, gap, declined, approved)
     planned["minimum_hours"] = config.MIN_REPLACEMENT_HOURS
     planned["slot_minutes"] = config.PLANNING_SLOT_MINUTES
@@ -469,6 +471,289 @@ def _notify_option(db, case_id: int, gap: dict, option: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 并发事件协调：一个候选人只能占一个岗位，多个请假事件之间需要自动让位
+# ---------------------------------------------------------------------------
+def _coverage_for_gap(db, gap_id: int) -> dict[str, Any] | None:
+    row = one(db, """
+        SELECT c.covered_count, c.min_count, c.gap_count
+          FROM coverage_gap g
+          JOIN v_shift_requirement_coverage c
+            ON c.requirement_id = g.requirement_id AND c.shift_id = g.shift_id
+         WHERE g.gap_id = ?
+    """, (gap_id,))
+    return dict(row) if row else None
+
+
+def _candidate_state(db, gap_id: int, employee_id: str) -> tuple[str, str | None, str]:
+    rows = rules.candidate_rows(db, gap_id)
+    row = next((r for r in rows if r["employee_id"] == employee_id), None)
+    if not row:
+        return "BLOCKED", "R-ASSIGN-CONFLICT", "候选已不在可排班池（离职/调店/不符合条件）"
+    return rules.judge_candidate(row)
+
+
+def _reserving_case(db, employee_id: str, shift_id: int, case_id: int) -> int | None:
+    row = one(db, """
+        SELECT g.case_id
+          FROM negotiation n
+          JOIN candidate_option o ON o.option_id = n.option_id
+          JOIN coverage_gap g ON g.gap_id = o.gap_id
+          JOIN shift s ON s.shift_id = g.shift_id
+          JOIN shift target ON target.shift_id = ?
+         WHERE n.status = 'SENT'
+           AND o.employee_id = ?
+           AND g.case_id <> ?
+           AND s.start_at < target.end_at
+           AND s.end_at > target.start_at
+         ORDER BY g.case_id
+         LIMIT 1
+    """, (shift_id, employee_id, case_id))
+    return row["case_id"] if row else None
+
+
+def _reserved_elsewhere(db, employee_id: str, shift_id: int, case_id: int) -> bool:
+    """候选是否已被同一时段的其他案件通知中（防止两个事件同时锁定同一人）。"""
+    return _reserving_case(db, employee_id, shift_id, case_id) is not None
+
+
+def _pending_for_case(db, case_id: int) -> dict[str, Any] | None:
+    row = one(db, """
+        SELECT n.negotiation_id, n.option_id, o.employee_id, o.gap_id, o.rank_no,
+               e.name AS employee_name
+          FROM negotiation n
+          JOIN candidate_option o ON o.option_id = n.option_id
+          JOIN employee e ON e.employee_id = o.employee_id
+         WHERE n.status = 'SENT'
+           AND o.gap_id IN (SELECT gap_id FROM coverage_gap WHERE case_id = ?)
+         ORDER BY n.negotiation_id DESC LIMIT 1
+    """, (case_id,))
+    return dict(row) if row else None
+
+
+def _cancel_pending(db, negotiation_id: int, option_id: int, reason: str) -> None:
+    db.execute("""
+        UPDATE negotiation SET status = 'CANCELLED', reply_text = ?, replied_at = ?
+         WHERE negotiation_id = ? AND status = 'SENT'
+    """, (reason, _now(), negotiation_id))
+    db.execute("""
+        UPDATE candidate_option
+           SET status = 'WITHDRAWN',
+               reason_text = COALESCE(reason_text, '') || '；' || ?,
+               updated_at = ?
+         WHERE option_id = ?
+    """, (reason, _now(), option_id))
+
+
+def _mark_option_withdrawn(db, option_id: int, reason: str) -> None:
+    db.execute("""
+        UPDATE candidate_option
+           SET status = 'WITHDRAWN',
+               reason_text = COALESCE(reason_text, '') || '；' || ?,
+               updated_at = ?
+         WHERE option_id = ? AND status IN ('RANKED', 'NOTIFIED')
+    """, (reason, _now(), option_id))
+
+
+def _notify_next_for_case(db, case_id: int) -> bool:
+    """为案件找一个“当前真实可用且未被其他案件占用”的候选并通知。"""
+    case = one(db, "SELECT * FROM replacement_case WHERE case_id = ?", (case_id,))
+    if not case:
+        return False
+    pending = _pending_for_case(db, case_id)
+    if pending:
+        return True
+    gaps = db.execute("""
+        SELECT g.*, r.role_label, s.start_at AS shift_start_at, s.end_at AS shift_end_at
+          FROM coverage_gap g
+          JOIN shift_requirement r ON r.requirement_id = g.requirement_id
+          JOIN shift s ON s.shift_id = g.shift_id
+         WHERE g.case_id = ?
+         ORDER BY g.seq
+    """, (case_id,)).fetchall()
+    for gap in gaps:
+        if gap["status"] == "FILLED":
+            continue
+        cov = _coverage_for_gap(db, gap["gap_id"])
+        if cov and cov["gap_count"] == 0:
+            continue
+        options = db.execute("""
+            SELECT o.*, e.name
+              FROM candidate_option o
+              JOIN employee e ON e.employee_id = o.employee_id
+             WHERE o.gap_id = ? AND o.eligibility = 'ELIGIBLE' AND o.status = 'RANKED'
+             ORDER BY o.rank_no
+        """, (gap["gap_id"],)).fetchall()
+        for option in options:
+            reserving_case = _reserving_case(db, option["employee_id"], gap["shift_id"], case_id)
+            if reserving_case is not None:
+                if reserving_case > case_id:
+                    # 更晚创建的案件占用了同一候选：按“先到先处理”原则让位给当前更早案件
+                    other_pending = _pending_for_case(db, reserving_case)
+                    if other_pending and other_pending["employee_id"] == option["employee_id"]:
+                        _cancel_pending(db, other_pending["negotiation_id"],
+                                        other_pending["option_id"],
+                                        "候选人已优先分配给更早的请假事件")
+                        _audit(db, case["correlation_id"], "candidate.priority_preempt",
+                               "CANDIDATE_OPTION", other_pending["option_id"], None,
+                               {"employee_id": option["employee_id"],
+                                "from_case": reserving_case, "to_case": case_id})
+                    else:
+                        continue
+                else:
+                    continue
+            eligibility, rule_code, reason = _candidate_state(db, gap["gap_id"], option["employee_id"])
+            if eligibility != "ELIGIBLE":
+                _mark_option_withdrawn(db, option["option_id"],
+                                       f"状态已变化，不再满足硬约束：{reason}")
+                continue
+            _notify(db, case_id, gap["gap_id"], option["option_id"], option["employee_id"],
+                    gap["window_start_at"], gap["window_end_at"], gap["role_label"])
+            _audit(db, case["correlation_id"], "candidate.notify", "CANDIDATE_OPTION",
+                   option["option_id"], None,
+                   {"employee_id": option["employee_id"], "reason": "通知当前有效候选"})
+            return True
+    return False
+
+
+def _reconcile_case(db, case_id: int) -> None:
+    """重算一个案件的真实覆盖/待回复状态；处理被其他事件先占用的候选。"""
+    case = one(db, "SELECT * FROM replacement_case WHERE case_id = ?", (case_id,))
+    if not case or case["status"] in {"RESOLVED", "CLOSED", "ESCALATED"}:
+        return
+    gaps = db.execute("""
+        SELECT g.*, r.role_label
+          FROM coverage_gap g
+          JOIN shift_requirement r ON r.requirement_id = g.requirement_id
+         WHERE g.case_id = ?
+         ORDER BY g.seq
+    """, (case_id,)).fetchall()
+
+    # 1) 其他事件补位后，本案件缺口可能已经达标；同时用全局覆盖刷新剩余缺口口径
+    for gap in gaps:
+        if gap["status"] == "FILLED":
+            continue
+        cov = _coverage_for_gap(db, gap["gap_id"])
+        if not cov:
+            continue
+        if cov["gap_count"] == 0:
+            window = _minutes_between(gap["window_start_at"], gap["window_end_at"])
+            db.execute("""
+                UPDATE coverage_gap
+                   SET status = 'FILLED', covered_minutes = gap_minutes, resolved_at = ?
+                 WHERE gap_id = ?
+            """, (_now(), gap["gap_id"]))
+            db.execute("""
+                INSERT INTO rule_evaluation
+                    (rule_code, subject_type, subject_id, result, detail_text, snapshot_json, evaluated_at)
+                VALUES ('R-STAFF-PEAK-BARISTA', 'GAP', ?, 'PASS',
+                        '缺口已由其他补位事件覆盖', ?, ?)
+            """, (str(gap["gap_id"]), json_text({"window_minutes": window}), _now()))
+            _audit(db, case["correlation_id"], "gap.filled_by_other_case", "COVERAGE_GAP",
+                   gap["gap_id"], None, {"covered_count": cov["covered_count"]})
+        else:
+            # 同一时段其他请假/补位会改变剩余缺口人数，刷新显示口径（缺口人时按剩余人数重算）
+            window = _minutes_between(gap["window_start_at"], gap["window_end_at"])
+            db.execute("""
+                UPDATE coverage_gap
+                   SET gap_count = ?, gap_minutes = ?, covered_minutes = 0,
+                       status = 'NEGOTIATING'
+                 WHERE gap_id = ? AND status != 'ESCALATED'
+            """, (cov["gap_count"], cov["gap_count"] * window, gap["gap_id"]))
+
+    # 2) 取消已填缺口上的待回复通知
+    pending = _pending_for_case(db, case_id)
+    if pending:
+        cov = _coverage_for_gap(db, pending["gap_id"])
+        if cov and cov["gap_count"] == 0:
+            _cancel_pending(db, pending["negotiation_id"], pending["option_id"],
+                            "该缺口已由其他补位覆盖")
+            pending = None
+        else:
+            eligibility, _rule, reason = _candidate_state(db, pending["gap_id"],
+                                                          pending["employee_id"])
+            shift_id = one(db, "SELECT shift_id FROM coverage_gap WHERE gap_id = ?",
+                           (pending["gap_id"],))["shift_id"]
+            if eligibility != "ELIGIBLE" or _reserved_elsewhere(db, pending["employee_id"],
+                                                                shift_id, case_id):
+                _cancel_pending(db, pending["negotiation_id"], pending["option_id"],
+                                f"候选状态已变化：{reason}")
+                pending = None
+
+    # 3) 没有有效待回复，则通知下一个候选
+    if pending is None:
+        _notify_next_for_case(db, case_id)
+
+    # 3.1) 清理已经不再满足硬约束的 RANKED 选项（例如已被其他事件排进同一班次）
+    for gap in db.execute("""
+        SELECT gap_id, status FROM coverage_gap WHERE case_id = ? ORDER BY seq
+    """, (case_id,)).fetchall():
+        if gap["status"] == "FILLED":
+            continue
+        for option in db.execute("""
+            SELECT option_id, employee_id FROM candidate_option
+             WHERE gap_id = ? AND eligibility = 'ELIGIBLE' AND status = 'RANKED'
+        """, (gap["gap_id"],)).fetchall():
+            eligibility, _rule, reason = _candidate_state(db, gap["gap_id"], option["employee_id"])
+            if eligibility != "ELIGIBLE":
+                _mark_option_withdrawn(db, option["option_id"],
+                                       f"状态已变化：{reason}")
+
+    # 4) 重算案件状态
+    gaps = db.execute("""
+        SELECT * FROM coverage_gap WHERE case_id = ? ORDER BY seq
+    """, (case_id,)).fetchall()
+    open_gaps = [g for g in gaps if g["status"] != "FILLED"]
+    filled_any = any(g["status"] == "FILLED" for g in gaps)
+    run_id = _run_id_for_case(db, case_id)
+    if not open_gaps:
+        db.execute("""
+            UPDATE replacement_case SET status = 'RESOLVED', closed_at = ?, summary = ?
+             WHERE case_id = ?
+        """, (_now(), "所有缺口已补齐，案件关闭", case_id))
+        db.execute("UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?",
+                   (_now(), case["event_id"]))
+        if run_id:
+            _step(db, run_id, "DECISION", "reconcile_case",
+                  {"case_id": case_id}, {"status": "RESOLVED"})
+            _finish_run(db, run_id, "SUCCEEDED", "所有缺口已补齐")
+        _audit(db, case["correlation_id"], "case.resolved", "REPLACEMENT_CASE",
+               case_id, None, {"reason": "all_gaps_filled"})
+    else:
+        pending = _pending_for_case(db, case_id)
+        if not pending and len(open_gaps) == 1 and open_gaps[0]["gap_count"] == 1:
+            pending = _offer_relay(db, case_id, open_gaps[0])
+        if not pending:
+            # 没有任何可通知候选：升级审批
+            payload = [{"gap_id": g["gap_id"], "role_label": "岗位",
+                        "gap_count": g["gap_count"],
+                        "window_minutes": _minutes_between(g["window_start_at"], g["window_end_at"])}
+                       for g in open_gaps]
+            _escalate_case(db, dict(case), payload,
+                           "当前无可用候选，转店长审批", severity="CRITICAL")
+            if run_id:
+                _step(db, run_id, "DECISION", "escalate", {"reason": "no_available_candidate"},
+                      {"status": "NEED_APPROVAL"})
+                _finish_run(db, run_id, "NEED_APPROVAL", "无可用候选，已升级审批")
+        else:
+            db.execute("UPDATE replacement_case SET status = ? WHERE case_id = ?",
+                       ("PARTIALLY_FILLED" if filled_any else "NEGOTIATING", case_id))
+            db.execute("UPDATE change_event SET status = 'PROCESSING' WHERE event_id = ?",
+                       (case["event_id"],))
+            if run_id:
+                _finish_run(db, run_id, "RUNNING",
+                            f"等待 {pending['employee_name']} 回复" if pending else "等待候选回复")
+
+
+def _reconcile_shift_cases(db, shift_id: int) -> None:
+    rows = db.execute("""
+        SELECT DISTINCT g.case_id FROM coverage_gap g JOIN replacement_case c USING (case_id)
+         WHERE g.shift_id = ? AND COALESCE(c.strategy, '') <> 'SPLIT_RELAY'
+    """, (shift_id,)).fetchall()
+    for row in sorted((r["case_id"] for r in rows)):
+        _reconcile_case(db, row)
+
+
 def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
                        options: list[dict[str, Any]]) -> int:
     """替换排班 + 变更单（调用方已开启事务）。"""
@@ -527,7 +812,7 @@ def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
               for name, before in employee_costs.items()}
     if sum(deltas.values()) != cost_delta:
         raise AgentError("变更明细净成本与变更单不一致")
-    if one(db, "SELECT 1 FROM v_shift_requirement_coverage WHERE shift_id = ? AND gap_count > 0",
+    if split and one(db, "SELECT 1 FROM v_shift_requirement_coverage WHERE shift_id = ? AND gap_count > 0",
            (gap["shift_id"],)):
         raise AgentError("补位后班次仍有未覆盖时段")
 
@@ -607,16 +892,21 @@ def _apply_replacement(db, case: dict[str, Any], gap: dict[str, Any],
     if old:
         db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?",
                    (change_id, old["assignment_id"]))
-    db.execute("""UPDATE coverage_gap
-                     SET status = 'FILLED', covered_minutes = gap_minutes,
-                         resolved_change_id = ?, resolved_at = ?
-                   WHERE gap_id = ?""", (change_id, _now(), gap["gap_id"]))
-    db.execute("""UPDATE replacement_case
-                     SET status = 'RESOLVED', closed_at = ?, summary = ?
-                   WHERE case_id = ?""",
-               (_now(), f"{names}{'接力' if split else ''}补位成功", case["case_id"]))
-    db.execute("UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?",
-               (_now(), case["event_id"]))
+    # 按本案件缺口自身的人时进度更新（不直接用全局覆盖率，
+    # 否则后发生的请假会“反向”把前一个已补上的案件重新判成未完成）
+    gap_total = int(gap["gap_minutes"])
+    gap_covered = min(gap_total, int(gap["covered_minutes"] or 0) + sum(item[2] for item in added))
+    if gap_covered >= gap_total:
+        db.execute("""UPDATE coverage_gap
+                         SET status = 'FILLED', covered_minutes = gap_minutes,
+                             resolved_change_id = ?, resolved_at = ?
+                       WHERE gap_id = ?""", (change_id, _now(), gap["gap_id"]))
+    else:
+        db.execute("""
+            UPDATE coverage_gap
+               SET status = 'NEGOTIATING', covered_minutes = ?
+             WHERE gap_id = ?
+        """, (gap_covered, gap["gap_id"]))
 
     covered = one(db, """
         SELECT covered_count FROM v_shift_requirement_coverage
@@ -779,11 +1069,15 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             single_replacement = len(gaps) == 1 and gaps[0]["gap_count"] == 1
             supports_slots = single_replacement and relay.applicable(gaps[0]["window_start_at"],
                                                                     gaps[0]["window_end_at"])
-            if supports_slots:
+            other_case = one(db, """SELECT 1 FROM coverage_gap WHERE shift_id = ? AND case_id <> ?
+                                      AND status = 'NEGOTIATING'""", (shift["shift_id"], case_id))
+            if other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
+                _notify_next_for_case(db, case_id)
+                pending = _pending_for_case(db, case_id)
+            elif supports_slots:
                 gap = gaps[0]
-                first = _next_eligible_option(db, gap["gap_id"], 0)
-                pending = (_notify_option(db, case_id, gap, first) if first
-                           else _offer_relay(db, case_id, gap))
+                _notify_next_for_case(db, case_id)
+                pending = _pending_for_case(db, case_id) or _offer_relay(db, case_id, gap)
 
             escalation_reason = "本地未找到合规补位方案，转店长审批"
             if not single_replacement:
@@ -835,6 +1129,164 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
 
 
 def reply_to_candidate(case_id: int, option_id: int, reply: str,
+                       reason_code: str | None = None, reason_text: str | None = None) -> dict[str, Any]:
+    db = connect()
+    try:
+        reply = reply.lower().strip()
+        if reply not in {"accept", "decline"}:
+            raise AgentError("回复必须是 accept 或 decline")
+
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            # 事务内重新读取，避免双击/并发事件造成旧状态操作
+            case = repo.case_detail(db, case_id)
+            if not case:
+                raise AgentError("案件不存在")
+            if case["status"] not in {"NEGOTIATING", "PARTIALLY_FILLED"}:
+                raise AgentError("当前案件不在协商状态")
+            if case["strategy"] == "SPLIT_RELAY":
+                db.execute("ROLLBACK")
+                return _reply_to_relay(case_id, option_id, reply, reason_code, reason_text)
+            pending = case.get("pending")
+            if not pending or pending["option_id"] != option_id:
+                raise AgentError("该候选项已不是当前待回复项，请刷新后重试")
+
+            negotiation_id = pending["negotiation_id"]
+            option = one(db, """
+                SELECT o.*, e.name FROM candidate_option o
+                  JOIN employee e ON e.employee_id = o.employee_id
+                 WHERE o.option_id = ?
+            """, (option_id,))
+            if not option:
+                raise AgentError("候选不存在")
+            gap = one(db, "SELECT * FROM coverage_gap WHERE gap_id = ?", (option["gap_id"],))
+            employee = one(db, "SELECT * FROM employee WHERE employee_id = ?", (option["employee_id"],))
+            run_id = _run_id_for_case(db, case_id)
+
+            if reply == "decline":
+                db.execute("""
+                    UPDATE negotiation
+                       SET status = 'DECLINED', reply_text = ?, decline_reason_code = ?,
+                           decline_reason_text = ?, replied_at = ?
+                     WHERE negotiation_id = ?
+                """, (reason_text or "临时有事，来不了。", reason_code or "UNKNOWN",
+                      reason_text or "临时有事", _now(), negotiation_id))
+                db.execute("UPDATE candidate_option SET status = 'DECLINED', updated_at = ? WHERE option_id = ?",
+                           (_now(), option_id))
+                if run_id:
+                    _step(db, run_id, "TOOL_CALL", "record_reply",
+                          {"option_id": option_id, "reply": "DECLINE", "reason": reason_code},
+                          {"next": "reconcile"})
+                _reconcile_case(db, case_id)
+                db.execute("COMMIT")
+                return repo.case_detail(db, case_id) or {}
+
+            # accept 前做两层复核：缺口是否已被其他事件补齐、候选人当前是否仍可用
+            cov = _coverage_for_gap(db, gap["gap_id"])
+            if gap["status"] == "FILLED" or (cov and cov["gap_count"] == 0):
+                db.execute("""
+                    UPDATE negotiation SET status = 'CANCELLED', reply_text = ?, replied_at = ?
+                     WHERE negotiation_id = ?
+                """, ("该缺口已由其他补位覆盖，无需再次安排。", _now(), negotiation_id))
+                db.execute("UPDATE candidate_option SET status = 'WITHDRAWN', updated_at = ? WHERE option_id = ?",
+                           (_now(), option_id))
+                _audit(db, case["correlation_id"], "candidate.expired", "CANDIDATE_OPTION",
+                       option_id, None, {"reason": "gap_already_filled"})
+                if run_id:
+                    _step(db, run_id, "DECISION", "revalidate_candidate",
+                          {"option_id": option_id},
+                          {"result": "gap_already_filled", "status": "WITHDRAWN"})
+                _reconcile_case(db, case_id)
+                db.execute("COMMIT")
+                return repo.case_detail(db, case_id) or {}
+
+            shift_id = gap["shift_id"]
+            eligibility, rule_code, reason = _candidate_state(db, gap["gap_id"], option["employee_id"])
+            if eligibility != "ELIGIBLE" or _reserved_elsewhere(db, option["employee_id"],
+                                                                shift_id, case_id):
+                db.execute("""
+                    UPDATE negotiation SET status = 'CANCELLED', reply_text = ?, replied_at = ?
+                     WHERE negotiation_id = ?
+                """, (f"该候选当前已不可用：{reason}", _now(), negotiation_id))
+                db.execute("""
+                    UPDATE candidate_option
+                       SET status = 'WITHDRAWN', block_reason = COALESCE(block_reason, ?),
+                           reason_text = COALESCE(reason_text, '') || '；' || ?, updated_at = ?
+                     WHERE option_id = ?
+                """, (reason, f"接单前复核失败：{reason}", _now(), option_id))
+                db.execute("""
+                    INSERT INTO rule_evaluation
+                        (rule_code, subject_type, subject_id, result, detail_text,
+                         snapshot_json, evaluated_at)
+                    VALUES ('R-ASSIGN-CONFLICT', 'CANDIDATE', ?, 'FAIL', ?, ?, ?)
+                """, (str(option_id), reason,
+                      json_text({"employee_id": option["employee_id"],
+                                 "gap_id": gap["gap_id"],
+                                 "reason": "revalidate_before_assign"}), _now()))
+                _audit(db, case["correlation_id"], "candidate.expired", "CANDIDATE_OPTION",
+                       option_id, None, {"reason": reason, "rule": rule_code})
+                if run_id:
+                    _step(db, run_id, "DECISION", "revalidate_candidate",
+                          {"option_id": option_id},
+                          {"result": "invalid_after_recheck", "reason": reason})
+                _reconcile_case(db, case_id)
+                db.execute("COMMIT")
+                return repo.case_detail(db, case_id) or {}
+
+            db.execute("""
+                UPDATE negotiation
+                   SET status = 'ACCEPTED', reply_text = ?, replied_at = ?
+                 WHERE negotiation_id = ?
+            """, ("同意，我按时到岗。", _now(), negotiation_id))
+            db.execute("UPDATE candidate_option SET status = 'ACCEPTED', updated_at = ? WHERE option_id = ?",
+                       (_now(), option_id))
+            change_id = _apply_replacement(db, case, gap, [option])
+            if run_id:
+                _step(db, run_id, "TOOL_CALL", "record_reply",
+                      {"option_id": option_id, "reply": "ACCEPT"}, {"change_id": change_id})
+                _step(db, run_id, "TOOL_CALL", "apply_schedule_change",
+                      {"case_id": case_id, "option_id": option_id},
+                      {"change_id": change_id})
+            # 关键：同一时段的其它案件需要重新评估，释放/顺延重复候选人
+            _reconcile_shift_cases(db, shift_id)
+            _reconcile_case(db, case_id)
+            db.execute("COMMIT")
+
+            result = repo.case_detail(db, case_id) or {}
+            try:
+                change = repo.change_detail(db, change_id)
+                narr = llm.narrate_change({
+                    "case": {"business_date": case["business_date"],
+                             "store": case["store_id"]},
+                    "change": {k: change[k] for k in
+                               ("title", "cost_before_cents", "cost_after_cents",
+                                "cost_delta_cents", "minutes_delta")},
+                    "basis": change.get("basis"),
+                    "candidate": {"employee_id": option["employee_id"],
+                                  "name": employee["name"]},
+                })
+                if narr.get("text"):
+                    db.execute("""
+                        UPDATE schedule_change
+                           SET basis_json = json_set(basis_json, '$.llm_narrative', ?)
+                         WHERE change_id = ?
+                    """, (narr["text"], change_id))
+                    result = repo.case_detail(db, case_id) or result
+                    result["llm_narrative"] = narr["text"]
+            except Exception:
+                pass
+            return result
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 场景三：多名核心咖啡师同时请假 → 应急预案 + 审批
+# ---------------------------------------------------------------------------
+def _reply_to_relay(case_id: int, option_id: int, reply: str,
                        reason_code: str | None = None, reason_text: str | None = None) -> dict[str, Any]:
     db = connect()
     try:
@@ -916,6 +1368,7 @@ def reply_to_candidate(case_id: int, option_id: int, reply: str,
                         if item["option_id"] != option_id and (failure := relay.member_failure(db, gap["gap_id"], item)):
                             raise AgentError(f"接力成员 {item['employee_id']} 合规复查未通过：{failure}")
                 change_id = _apply_replacement(db, case, gap, options)
+                _reconcile_case(db, case_id)
                 if run_id:
                     _step(db, run_id, "TOOL_CALL", "record_reply",
                           {"option_id": option_id, "reply": "ACCEPT"}, {"change_id": change_id})
@@ -1001,6 +1454,7 @@ def reply_to_candidate(case_id: int, option_id: int, reply: str,
 # ---------------------------------------------------------------------------
 # 场景三：多名核心咖啡师同时请假 → 应急预案 + 审批
 # ---------------------------------------------------------------------------
+
 def start_extreme_scenario() -> dict[str, Any]:
     db = connect()
     try:
@@ -1230,13 +1684,38 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
                                 AND status IN ('PLANNED','CONFIRMED')""",
                       (shift["shift_id"], leave_emp["employee_id"]))
             old_week = _weekly_load(db, leave_emp["employee_id"]) if old else None
-            weeks_before = {emp_id: _weekly_load(db, emp_id) for emp_id in ("EMP011", "EMP008")}
+            try:
+                plan_actions = json.loads(plan["actions_json"]) if plan["actions_json"] else {}
+            except json.JSONDecodeError:
+                plan_actions = {}
+            wanted: list[tuple[str, str]] = []
+            for emp_id in plan_actions.get("borrow_employees", []):
+                wanted.append((emp_id, "BORROW"))
+            for item in plan_actions.get("local_backfill", []):
+                emp_id = item.get("employee_id") if isinstance(item, dict) else item
+                if emp_id:
+                    wanted.append((emp_id, "REPLACEMENT"))
+            # 去重
+            wanted = list(dict.fromkeys(wanted))
+            weeks_before = {emp_id: _weekly_load(db, emp_id) for emp_id, _source in wanted}
             if old:
                 db.execute("UPDATE assignment SET status = 'REPLACED', updated_at = ? WHERE assignment_id = ?",
                            (_now(), old["assignment_id"]))
             added = []
-            for emp_id, source in (("EMP011", "BORROW"), ("EMP008", "REPLACEMENT")):
+            skipped = []
+            for emp_id, source in wanted:
                 emp = one(db, "SELECT * FROM employee WHERE employee_id = ?", (emp_id,))
+                if not emp:
+                    skipped.append((emp_id, "员工不存在"))
+                    continue
+                already = one(db, """
+                    SELECT 1 FROM assignment
+                     WHERE shift_id = ? AND employee_id = ?
+                       AND status IN ('PLANNED','CONFIRMED') LIMIT 1
+                """, (shift["shift_id"], emp_id))
+                if already:
+                    skipped.append((emp_id, "已在该班次"))
+                    continue
                 aid = db.execute("""
                     INSERT INTO assignment
                         (shift_id, employee_id, planned_start_at, planned_end_at,
@@ -1297,22 +1776,50 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
                       "应急预案执行补位", json_text({"employee_id": emp_id})))
             if item_delta != cost_delta:
                 raise AgentError(f"应急预案变更明细增量({item_delta}) != 头部增量({cost_delta})")
-            try:
-                plan_actions = json.loads(plan["actions_json"]) if plan["actions_json"] else {}
-            except json.JSONDecodeError:
-                plan_actions = {}
             db.execute("UPDATE schedule_change SET basis_json = json_set(basis_json, '$.actions', ?) WHERE change_id = ?",
                        (json_text(plan_actions), change_id))
-            db.execute("UPDATE coverage_gap SET status = 'FILLED', covered_minutes = gap_minutes, "
-                       "resolved_change_id = ?, resolved_at = ? WHERE case_id = ?",
-                       (change_id, _now(), plan["case_id"]))
-            db.execute("UPDATE replacement_case SET status = 'RESOLVED', closed_at = ?, summary = ? "
-                       "WHERE case_id = ?",
-                       (_now(), "店长批准应急预案，跨店借调与本地补位已执行", plan["case_id"]))
+            # 只把实际达到覆盖的缺口标记为已补齐，避免审批动作“假装”补齐
+            gaps = db.execute("""
+                SELECT g.gap_id, g.gap_minutes, g.window_start_at, g.window_end_at,
+                       r.role_label
+                  FROM coverage_gap g
+                  JOIN shift_requirement r ON r.requirement_id = g.requirement_id
+                 WHERE g.case_id = ? ORDER BY g.seq
+            """, (plan["case_id"],)).fetchall()
+            unfilled = []
+            for gap in gaps:
+                cov = _coverage_for_gap(db, gap["gap_id"])
+                if cov and cov["gap_count"] == 0:
+                    db.execute("""
+                        UPDATE coverage_gap SET status = 'FILLED', covered_minutes = gap_minutes,
+                               resolved_change_id = ?, resolved_at = ? WHERE gap_id = ?
+                    """, (change_id, _now(), gap["gap_id"]))
+                else:
+                    unfilled.append(gap)
+                    db.execute("UPDATE coverage_gap SET status = 'ESCALATED' WHERE gap_id = ?",
+                               (gap["gap_id"],))
+            if unfilled:
+                summary = (f"店长批准应急预案，已执行补位；仍有 {len(unfilled)} 个缺口需人工处理："
+                           + "、".join(g["role_label"] for g in unfilled))
+                db.execute("""
+                    UPDATE replacement_case SET status = 'PARTIALLY_FILLED', closed_at = ?, summary = ?
+                     WHERE case_id = ?
+                """, (_now(), summary, plan["case_id"]))
+            else:
+                db.execute("""
+                    UPDATE replacement_case SET status = 'RESOLVED', closed_at = ?, summary = ?
+                     WHERE case_id = ?
+                """, (_now(), "店长批准应急预案，跨店借调与本地补位已执行", plan["case_id"]))
+            db.execute("UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?",
+                       (_now(), case["event_id"]))
             db.execute("UPDATE emergency_plan SET status = 'EXECUTED', executed_at = ? WHERE plan_id = ?",
                        (_now(), plan["plan_id"]))
             for emp_id, aid, _ in added:
                 db.execute("UPDATE assignment SET change_id = ? WHERE assignment_id = ?", (change_id, aid))
+            if skipped:
+                _audit(db, case["correlation_id"], "plan.skip_occupied_employee", "EMERGENCY_PLAN",
+                       plan["plan_id"], None, {"skipped": [{"employee_id": e, "reason": r}
+                                                          for e, r in skipped]})
             _audit(db, case["correlation_id"], "approval.approve", "EMERGENCY_PLAN",
                    plan["plan_id"], {"status": "PENDING"}, {"status": "APPROVED"})
             _audit(db, case["correlation_id"], "change.apply", "SCHEDULE_CHANGE", change_id,
@@ -1320,8 +1827,10 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
             if run_id:
                 _step(db, run_id, "DECISION", "decide_approval",
                       {"approval_id": approval_id, "decision": "APPROVED"},
-                      {"change_id": change_id, "cost_delta_cents": cost_delta})
-                _finish_run(db, run_id, "SUCCEEDED", "店长批准预案，已执行借调与补位")
+                      {"change_id": change_id, "cost_delta_cents": cost_delta,
+                       "unfilled": len(unfilled)})
+                _finish_run(db, run_id, "SUCCEEDED",
+                            "店长批准预案，已执行" if not unfilled else "店长批准预案，仍有缺口需人工处理")
             db.execute("COMMIT")
             try:
                 change = repo.change_detail(db, change_id)

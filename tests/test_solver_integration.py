@@ -105,8 +105,8 @@ def test_confirmation_rechecks_live_candidate_eligibility(seeded):
     case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
     with closing(db.connect()) as conn:
         conn.execute("UPDATE employee SET status = 'RESIGNED' WHERE employee_id = 'EMP008'")
-    with pytest.raises(agent.AgentError, match="当前候补已不在"):
-        agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
+    updated = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
+    assert updated["pending"]["employee_id"] == "EMP009"
     with closing(db.connect()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM schedule_change").fetchone()[0] == 0
 
