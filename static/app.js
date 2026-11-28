@@ -312,12 +312,21 @@
         </div>`;
       return;
     }
-    badge.textContent = STATUS_LABEL[c.status] || c.status;
+    badge.textContent = c.leave_status === "SUBMITTED" ? "待主管审批" :
+      c.leave_status === "REJECTED" ? "请假已拒绝" : STATUS_LABEL[c.status] || c.status;
     badge.className = `badge ${STATUS_TONE[c.status] || "badge-soft"}`;
 
     const html = [];
     html.push(renderCaseBanner(c));
-    if (!c.gaps?.length) {
+    if (c.leave_status === "SUBMITTED") {
+      html.push(`<div class="case-banner">
+        <div class="title">待主管审批请假</div>
+        <div class="reply-actions">
+          <button class="btn green" data-action="leave-decision" data-decision="approve">同意请假</button>
+          <button class="btn red" data-action="leave-decision" data-decision="reject">拒绝请假</button>
+        </div>
+      </div>`);
+    } else if (c.leave_status !== "REJECTED" && !c.gaps?.length) {
       const noRequirement = String(c.summary || "").includes("尚未配置");
       html.push(`<div class="case-banner">
         <div class="title-row"><div class="title">${noRequirement ? "该班次未配置最低岗位需求" : "本次事件未产生可计算缺口"}</div><span class="badge ${noRequirement ? "amber" : "green"}">${noRequirement ? "无法评估缺口" : "无需补位"}</span></div>
@@ -605,7 +614,7 @@
       state.selectedDate = res.case.business_date;
       render(res.state);
       const { start_local, end_local } = res.case.payload;
-      toast(`已记录 ${res.case.business_date} ${start_local}–${end_local} 请假`);
+      toast(`已提交 ${res.case.business_date} ${start_local}–${end_local} 请假申请，等待主管审批`);
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -636,6 +645,22 @@
     } finally {
       setBusy(false);
       await refresh().catch(() => {});
+    }
+  }
+
+  async function decideLeave(decision) {
+    const caseId = state.data?.latest_case?.case_id;
+    if (!caseId) return;
+    setBusy(true, "记录请假审批…");
+    try {
+      const res = await api(`/api/cases/${caseId}/leave/decide`, "POST", { decision });
+      state.data = res.state;
+      render(res.state);
+      toast(decision === "approve" ? "主管已同意请假" : "主管已拒绝请假");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -672,7 +697,7 @@
         });
         state.data = res.state;
         render(res.state);
-        toast("已生成午间收银缺口，候选周杰（EMP007）已收到通知");
+        toast("午间请假已提交，请先审批");
         document.querySelector("#agent-workspace")?.scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (err) {
         toast(err.message, true);
@@ -695,7 +720,7 @@
         });
         state.data = res.state;
         render(res.state);
-        toast("已触发；候选清单中可展开查看 EMP003 被周工时上限拦截的证据");
+        toast("请假已提交，同意后可查看候选人的合规校验");
         document.querySelector("#agent-workspace")?.scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (err) {
         toast(err.message, true);
@@ -743,6 +768,7 @@
     const btn = event.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;
+    if (action === "leave-decision") decideLeave(btn.dataset.decision);
     if (action === "reply") reply(btn.dataset.option, btn.dataset.reply);
     if (action === "approve") decide(btn.dataset.approval, "approve");
     if (action === "reject") decide(btn.dataset.approval, "reject");

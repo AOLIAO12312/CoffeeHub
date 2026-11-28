@@ -1069,8 +1069,6 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
         idem = _idem(parsed["employee_id"], parsed["business_date"], parsed["template_code"],
                      text[:80], started[:16])
         store = context["store"]
-        period_id = _period_id(db, store["store_id"])
-
         db.execute("BEGIN IMMEDIATE")
         try:
             event_id = db.execute("""
@@ -1085,11 +1083,11 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
             leave_id = db.execute("""
                 INSERT INTO leave_request
                     (event_id, employee_id, store_id, leave_type, start_at, end_at,
-                     reason_text, status, approved_by, approved_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?)
+                     reason_text, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'SUBMITTED')
             """, (event_id, parsed["employee_id"], store["store_id"], parsed["leave_type"],
                   leave_start, leave_end,
-                  parsed["reason"], MANAGER_ID, config.DEMO_EVENT_TIME)).lastrowid
+                  parsed["reason"])).lastrowid
             case_id = db.execute("""
                 INSERT INTO replacement_case
                     (event_id, leave_id, store_id, business_date, status, strategy,
@@ -1097,138 +1095,180 @@ def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, 
                 VALUES (?, ?, ?, ?, 'OPEN', 'SEQUENTIAL_FALLBACK', ?, ?, ?, ?)
             """, (event_id, leave_id, store["store_id"], parsed["business_date"],
                   json_text(_weights(db)),
-                  f"{parsed['employee_name']} 请假，正在扫描{parsed['shift_name']}班次缺口",
+                  f"{parsed['employee_name']} 请假申请待主管审批",
                   started, correlation)).lastrowid
-            gaps = _detect_gaps(db, case_id, shift["shift_id"], leave_start, leave_end)
-            requirement_count = one(
-                db, "SELECT COUNT(*) AS c FROM shift_requirement WHERE shift_id = ?",
-                (shift["shift_id"],))["c"]
-            if not gaps:
-                # 没有缺口不等于“事件无效”：请假仍然要落库，并向店长区分两种原因
-                if requirement_count:
-                    summary = (f"请假已记录；{parsed['shift_name']}班次岗位配置仍达标，"
-                               "无需补位，请店长确认现场安排。")
-                    reason = "requirements_satisfied"
-                else:
-                    summary = (f"请假已记录；{parsed['shift_name']}班次尚未配置最低岗位需求，"
-                               "系统无法评估缺口，建议店长补充岗位标准。")
-                    reason = "requirements_missing"
+            run_id = _start_run(db, event_id, case_id, "登记请假申请", correlation)
+            _step(db, run_id, "TOOL_CALL", "parse_leave_event",
+                  {"raw_text": text, "hint": employee_hint}, {"parsed": parsed, "meta": parse_meta})
+            _finish_run(db, run_id, "NEED_APPROVAL", "等待主管审批请假")
+            _audit(db, correlation, "leave.submit", "LEAVE_REQUEST", leave_id, None,
+                   {"status": "SUBMITTED"})
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        return repo.case_detail(db, case_id) or {}
+    finally:
+        db.close()
+
+
+def _plan_approved_leave(db, case: dict[str, Any], run_id: int) -> None:
+    case_id, event_id, correlation = case["case_id"], case["event_id"], case["correlation_id"]
+    parsed = case["payload"]
+    shift = parsed["shift"]
+    leave_start, leave_end = case["leave_start_at"], case["leave_end_at"]
+    gaps = _detect_gaps(db, case_id, shift["shift_id"], leave_start, leave_end)
+    requirement_count = one(
+        db, "SELECT COUNT(*) AS c FROM shift_requirement WHERE shift_id = ?",
+        (shift["shift_id"],))["c"]
+    if not gaps:
+        # 没有缺口不等于“事件无效”：请假仍然要落库，并向店长区分两种原因
+        if requirement_count:
+            summary = (f"请假已记录；{parsed['shift_name']}班次岗位配置仍达标，"
+                       "无需补位，请店长确认现场安排。")
+            reason = "requirements_satisfied"
+        else:
+            summary = (f"请假已记录；{parsed['shift_name']}班次尚未配置最低岗位需求，"
+                       "系统无法评估缺口，建议店长补充岗位标准。")
+            reason = "requirements_missing"
+        db.execute("""
+            UPDATE replacement_case
+               SET status = 'RESOLVED', closed_at = ?, summary = ?
+             WHERE case_id = ?
+        """, (_now(), summary, case_id))
+        db.execute("""
+            UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?
+        """, (_now(), event_id))
+        _step(db, run_id, "TOOL_CALL", "analyze_gap",
+              {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
+              {"case_id": case_id, "gaps": [], "requirements_configured": requirement_count})
+        _step(db, run_id, "DECISION", "determine_no_action",
+              {"reason": reason},
+              {"summary": summary, "status": "RESOLVED"})
+        _finish_run(db, run_id, "SUCCEEDED", summary)
+        _audit(db, correlation, "case.no_action", "REPLACEMENT_CASE", case_id,
+               None, {"reason": reason, "summary": summary})
+        return
+    db.execute("UPDATE replacement_case SET status = 'ANALYZING' WHERE case_id = ?", (case_id,))
+    weights = _weights(db)
+    all_options: list[dict[str, Any]] = []
+    for gap in gaps:
+        gap["min_count"] = one(db, "SELECT min_count FROM shift_requirement WHERE requirement_id = ?",
+                               (gap["requirement_id"],))["min_count"]
+        all_options.extend(_persist_options(db, gap, weights))
+
+    pending = None
+    single_replacement = len(gaps) == 1 and gaps[0]["gap_count"] == 1
+    manual_trim = one(db, """
+        SELECT 1 FROM assignment
+         WHERE shift_id = ? AND employee_id = ? AND status IN ('PLANNED','CONFIRMED')
+           AND planned_start_at < ? AND planned_end_at > ?
+           AND ((planned_start_at < ? AND planned_end_at > ?)
+             OR (break_minutes > 0 AND (planned_start_at < ? OR planned_end_at > ?)))
+    """, (shift["shift_id"], parsed["employee_id"], leave_end, leave_start,
+          leave_start, leave_end, leave_start, leave_end))
+    supports_slots = single_replacement and relay.applicable(gaps[0]["window_start_at"],
+                                                            gaps[0]["window_end_at"])
+    other_case = one(db, """SELECT 1 FROM coverage_gap WHERE shift_id = ? AND case_id <> ?
+                              AND status = 'NEGOTIATING'""", (shift["shift_id"], case_id))
+    joint_single = (
+        len(gaps) == 2
+        and {g["role_label"] for g in gaps} == {"持证资深咖啡师", "咖啡师"}
+        and all(g["gap_count"] == 1 and relay.applicable(g["window_start_at"], g["window_end_at"])
+                for g in gaps)
+    )
+    complex_coverage = any(g["gap_minutes"] != g["window_minutes"] * g["gap_count"] for g in gaps)
+    if joint_single and not manual_trim and not complex_coverage:
+        db.execute("""
+            UPDATE replacement_case
+               SET ranking_profile_json = json_set(ranking_profile_json, '$.joint_single', 1)
+             WHERE case_id = ?
+        """, (case_id,))
+    if manual_trim or complex_coverage:
+        pass
+    elif other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
+        _notify_next_for_case(db, case_id)
+        pending = _pending_for_case(db, case_id)
+    elif joint_single:
+        _notify_next_for_case(db, case_id)
+        pending = _pending_for_case(db, case_id)
+    elif supports_slots:
+        gap = gaps[0]
+        _notify_next_for_case(db, case_id)
+        pending = _pending_for_case(db, case_id) or _offer_relay(db, case_id, gap)
+
+    escalation_reason = "本地未找到合规补位方案，转店长审批"
+    if manual_trim:
+        escalation_reason = "请假涉及班中拆分或休息时段，转店长核对"
+    elif complex_coverage:
+        escalation_reason = "缺口人数随时段变化，转店长协调"
+    elif not single_replacement:
+        escalation_reason = "班次需协调多项缺口，转店长审批"
+    elif not supports_slots:
+        escalation_reason = "缺口时长不满足小时粒度或最短连续补位要求，转店长审批"
+    if pending is None:
+        _escalate_case(db, {"case_id": case_id, "store_id": case["store_id"],
+                            "business_date": parsed["business_date"],
+                            "correlation_id": correlation, "event_id": event_id},
+                       gaps, escalation_reason)
+    else:
+        db.execute("UPDATE coverage_gap SET status = 'NEGOTIATING' WHERE gap_id = ?",
+                   (pending["gap_id"],))
+
+    _step(db, run_id, "TOOL_CALL", "analyze_gap",
+          {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
+          {"case_id": case_id,
+           "gaps": [{"gap_id": g["gap_id"], "role": g["role_label"],
+                     "missing": g["gap_count"]} for g in gaps]})
+    _step(db, run_id, "TOOL_CALL", "rank_candidates",
+          {"gaps": [g["gap_id"] for g in gaps]},
+          {"options": len(all_options),
+           "eligible": sum(1 for o in all_options if o.get("eligibility") == "ELIGIBLE"),
+           "optimized_plans": sum(1 for o in all_options
+                                  if o.get("score_detail", {}).get("solver", {}).get("method") == "cp_sat")})
+    if pending:
+        _step(db, run_id, "TOOL_CALL", "notify_candidate",
+              {"option_id": pending["option_id"], "employee_id": pending["employee_id"]},
+              {"negotiation_id": pending["negotiation_id"], "status": "SENT"})
+        _finish_run(db, run_id, "RUNNING", "已定位缺口并通知首选候选人，等待回复")
+    else:
+        _step(db, run_id, "DECISION", "escalate", {"gaps": gaps},
+              {"status": "NEED_APPROVAL"})
+        _finish_run(db, run_id, "NEED_APPROVAL", escalation_reason)
+
+
+def decide_leave(case_id: int, decision: str, comment: str | None = None) -> dict[str, Any]:
+    if decision not in {"approve", "reject"}:
+        raise AgentError("请假审批操作必须是 approve 或 reject")
+    db = connect()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            case = repo.case_detail(db, case_id)
+            if not case or case["leave_status"] != "SUBMITTED":
+                raise AgentError("该申请已处理或不存在")
+            approved = decision == "approve"
+            status = "APPROVED" if approved else "REJECTED"
+            now = _now()
+            db.execute("""
+                UPDATE leave_request SET status = ?, approved_by = ?, approved_at = ?
+                 WHERE leave_id = ?
+            """, (status, MANAGER_ID if approved else None, now if approved else None, case["leave_id"]))
+            _audit(db, case["correlation_id"], f"leave.{decision}", "LEAVE_REQUEST", case["leave_id"],
+                   {"status": "SUBMITTED"}, {"status": status, "decided_by": MANAGER_ID, "comment": comment})
+            run_id = case["run"]["run_id"]
+            _step(db, run_id, "DECISION", "decide_leave", {"decision": decision}, {"status": status})
+            if approved:
+                _plan_approved_leave(db, case, run_id)
+            else:
                 db.execute("""
-                    UPDATE replacement_case
-                       SET status = 'RESOLVED', closed_at = ?, summary = ?
+                    UPDATE replacement_case SET status = 'CLOSED', closed_at = ?, summary = '主管已拒绝请假'
                      WHERE case_id = ?
-                """, (_now(), summary, case_id))
+                """, (now, case_id))
                 db.execute("""
                     UPDATE change_event SET status = 'COMPLETED', processed_at = ? WHERE event_id = ?
-                """, (_now(), event_id))
-                run_id = _start_run(db, event_id, case_id,
-                                    f"处理 {parsed['employee_id']} 的请假事件", correlation)
-                _step(db, run_id, "TOOL_CALL", "parse_leave_event",
-                      {"raw_text": text, "hint": employee_hint},
-                      {"parsed": parsed, "meta": parse_meta})
-                _step(db, run_id, "TOOL_CALL", "analyze_gap",
-                      {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
-                      {"case_id": case_id, "gaps": [], "requirements_configured": requirement_count})
-                _step(db, run_id, "DECISION", "determine_no_action",
-                      {"reason": reason},
-                      {"summary": summary, "status": "RESOLVED"})
-                _finish_run(db, run_id, "SUCCEEDED", summary)
-                _audit(db, correlation, "case.no_action", "REPLACEMENT_CASE", case_id,
-                       None, {"reason": reason, "summary": summary})
-                db.execute("COMMIT")
-                return repo.case_detail(db, case_id) or {}
-            db.execute("UPDATE replacement_case SET status = 'ANALYZING' WHERE case_id = ?", (case_id,))
-            weights = _weights(db)
-            all_options: list[dict[str, Any]] = []
-            for gap in gaps:
-                gap["min_count"] = one(db, "SELECT min_count FROM shift_requirement WHERE requirement_id = ?",
-                                       (gap["requirement_id"],))["min_count"]
-                all_options.extend(_persist_options(db, gap, weights))
-
-            pending = None
-            single_replacement = len(gaps) == 1 and gaps[0]["gap_count"] == 1
-            manual_trim = one(db, """
-                SELECT 1 FROM assignment
-                 WHERE shift_id = ? AND employee_id = ? AND status IN ('PLANNED','CONFIRMED')
-                   AND planned_start_at < ? AND planned_end_at > ?
-                   AND ((planned_start_at < ? AND planned_end_at > ?)
-                     OR (break_minutes > 0 AND (planned_start_at < ? OR planned_end_at > ?)))
-            """, (shift["shift_id"], parsed["employee_id"], leave_end, leave_start,
-                  leave_start, leave_end, leave_start, leave_end))
-            supports_slots = single_replacement and relay.applicable(gaps[0]["window_start_at"],
-                                                                    gaps[0]["window_end_at"])
-            other_case = one(db, """SELECT 1 FROM coverage_gap WHERE shift_id = ? AND case_id <> ?
-                                      AND status = 'NEGOTIATING'""", (shift["shift_id"], case_id))
-            joint_single = (
-                len(gaps) == 2
-                and {g["role_label"] for g in gaps} == {"持证资深咖啡师", "咖啡师"}
-                and all(g["gap_count"] == 1 and relay.applicable(g["window_start_at"], g["window_end_at"])
-                        for g in gaps)
-            )
-            complex_coverage = any(g["gap_minutes"] != g["window_minutes"] * g["gap_count"] for g in gaps)
-            if joint_single and not manual_trim and not complex_coverage:
-                db.execute("""
-                    UPDATE replacement_case
-                       SET ranking_profile_json = json_set(ranking_profile_json, '$.joint_single', 1)
-                     WHERE case_id = ?
-                """, (case_id,))
-            if manual_trim or complex_coverage:
-                pass
-            elif other_case and all(relay.applicable(g["window_start_at"], g["window_end_at"]) for g in gaps):
-                _notify_next_for_case(db, case_id)
-                pending = _pending_for_case(db, case_id)
-            elif joint_single:
-                _notify_next_for_case(db, case_id)
-                pending = _pending_for_case(db, case_id)
-            elif supports_slots:
-                gap = gaps[0]
-                _notify_next_for_case(db, case_id)
-                pending = _pending_for_case(db, case_id) or _offer_relay(db, case_id, gap)
-
-            escalation_reason = "本地未找到合规补位方案，转店长审批"
-            if manual_trim:
-                escalation_reason = "请假涉及班中拆分或休息时段，转店长核对"
-            elif complex_coverage:
-                escalation_reason = "缺口人数随时段变化，转店长协调"
-            elif not single_replacement:
-                escalation_reason = "班次需协调多项缺口，转店长审批"
-            elif not supports_slots:
-                escalation_reason = "缺口时长不满足小时粒度或最短连续补位要求，转店长审批"
-            if pending is None:
-                _escalate_case(db, {"case_id": case_id, "store_id": store["store_id"],
-                                    "business_date": parsed["business_date"],
-                                    "correlation_id": correlation, "event_id": event_id},
-                               gaps, escalation_reason)
-            else:
-                db.execute("UPDATE coverage_gap SET status = 'NEGOTIATING' WHERE gap_id = ?",
-                           (pending["gap_id"],))
-
-            run_id = _start_run(db, event_id, case_id,
-                                f"处理 {parsed['employee_id']} 的请假事件", correlation)
-            _step(db, run_id, "TOOL_CALL", "parse_leave_event",
-                  {"raw_text": text, "hint": employee_hint},
-                  {"parsed": parsed, "meta": parse_meta})
-            _step(db, run_id, "TOOL_CALL", "analyze_gap",
-                  {"business_date": parsed["business_date"], "shift_id": shift["shift_id"]},
-                  {"case_id": case_id,
-                   "gaps": [{"gap_id": g["gap_id"], "role": g["role_label"],
-                             "missing": g["gap_count"]} for g in gaps]})
-            _step(db, run_id, "TOOL_CALL", "rank_candidates",
-                  {"gaps": [g["gap_id"] for g in gaps]},
-                  {"options": len(all_options),
-                   "eligible": sum(1 for o in all_options if o.get("eligibility") == "ELIGIBLE"),
-                   "optimized_plans": sum(1 for o in all_options
-                                          if o.get("score_detail", {}).get("solver", {}).get("method") == "cp_sat")})
-            if pending:
-                _step(db, run_id, "TOOL_CALL", "notify_candidate",
-                      {"option_id": pending["option_id"], "employee_id": pending["employee_id"]},
-                      {"negotiation_id": pending["negotiation_id"], "status": "SENT"})
-                _finish_run(db, run_id, "RUNNING", "已定位缺口并通知首选候选人，等待回复")
-            else:
-                _step(db, run_id, "DECISION", "escalate", {"gaps": gaps},
-                      {"status": "NEED_APPROVAL"})
-                _finish_run(db, run_id, "NEED_APPROVAL", escalation_reason)
-            db.execute("UPDATE change_event SET status = 'PROCESSING' WHERE event_id = ?", (event_id,))
+                """, (now, case["event_id"]))
+                _finish_run(db, run_id, "SUCCEEDED", "主管已拒绝请假")
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
@@ -1975,6 +2015,7 @@ def decide_approval(approval_id: int, decision: str, comment: str | None = None)
 def auto_scenario1() -> dict[str, Any]:
     case = start_leave_event("店长，我明早有课，周六早班（7点到11点）来不了了，能请个假吗？",
                              "EMP002")
+    case = decide_leave(case["case_id"], "approve", "演示：主管同意请假")
     pending = case.get("pending")
     if pending:
         case = reply_to_candidate(case["case_id"], pending["option_id"], "decline",
@@ -2004,4 +2045,5 @@ def start_relay_demo() -> dict[str, Any]:
         raise
     finally:
         db.close()
-    return start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    case = start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    return decide_leave(case["case_id"], "approve", "演示：主管同意请假")

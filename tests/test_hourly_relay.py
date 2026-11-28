@@ -58,7 +58,7 @@ def test_relay_waits_for_all_confirmations_before_writing(seeded, monkeypatch, m
 
 
 @pytest.mark.parametrize("minimum", (1, 2))
-def test_one_hour_segment_is_feasible_only_with_the_one_hour_minimum(seeded, monkeypatch, minimum):
+def test_one_hour_segment_is_feasible_only_with_the_one_hour_minimum(seeded, monkeypatch, minimum, approved_leave):
     monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", minimum)
     with closing(db.connect()) as conn:
         conn.executemany("""
@@ -70,7 +70,7 @@ def test_one_hour_segment_is_feasible_only_with_the_one_hour_minimum(seeded, mon
             ("EMP009", config.DEMO_BUSINESS_DATE, "07:00", "08:00"),
             ("EMP003", config.DEMO_BUSINESS_DATE, "07:00", "11:00"),
         ])
-    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    case = approved_leave("店长，我周六早班能请个假吗？", "EMP002")
     plan = case["ranking_profile"]["relay"]
     if minimum == 2:
         assert case["status"] == "ESCALATED"
@@ -149,6 +149,9 @@ def test_early_departure_only_replaces_the_final_hour(seeded, monkeypatch, model
     with TestClient(app) as client:
         response = client.post("/api/events", json={"text": message, "employee_id": "EMP002"})
         assert response.status_code == 200, response.text
+        case_id = response.json()["case"]["case_id"]
+        response = client.post(f"/api/cases/{case_id}/leave/decide", json={"decision": "approve"})
+        assert response.status_code == 200, response.text
     body = response.json()
     case = body["case"]
     gap = case["gaps"][0]
@@ -208,6 +211,9 @@ def test_wednesday_late_arrival_only_marks_absence_before_arrival(seeded, monkey
             "text": "李雷：店长，我不太舒服，周三上午9点多到",
         })
         assert response.status_code == 200, response.text
+        case_id = response.json()["case"]["case_id"]
+        response = client.post(f"/api/cases/{case_id}/leave/decide", json={"decision": "approve"})
+        assert response.status_code == 200, response.text
     body = response.json()
     case = body["case"]
     assert case["business_date"] == "2026-11-25"
@@ -226,3 +232,22 @@ def test_wednesday_late_arrival_only_marks_absence_before_arrival(seeded, monkey
 def test_late_arrival_without_a_time_requires_clarification(seeded):
     with pytest.raises(agent.AgentError, match="确认几点到岗"):
         agent.start_leave_event("李雷：周三上午我会晚点到", None)
+
+
+def test_rejected_leave_preserves_the_roster(seeded):
+    with TestClient(app) as client:
+        response = client.post("/api/events", json={"text": "李雷周六早班请假"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        case_id = body["case"]["case_id"]
+        initial_shifts = body["state"]["shifts"]
+        assert all(not a["on_leave"] for shift in initial_shifts for a in shift["assignments"])
+        endpoint = f"/api/cases/{case_id}/leave/decide"
+        response = client.post(endpoint, json={"decision": "reject"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        case = body["case"]
+        assert (case["leave_status"], case["status"]) == ("REJECTED", "CLOSED")
+        assert not case["gaps"] and not case["pending"] and not case["change"]
+        assert body["state"]["shifts"] == initial_shifts
+        assert client.post(endpoint, json={"decision": "approve"}).status_code == 400

@@ -145,6 +145,15 @@ class ApprovalIn(BaseModel):
     comment: str | None = None
 
 
+@app.post("/api/cases/{case_id}/leave/decide")
+def api_decide_leave(case_id: int, body: ApprovalIn):
+    try:
+        case = agent.decide_leave(case_id, body.decision, body.comment)
+    except agent.AgentError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"case": case, "state": _state(case_id)}
+
+
 @app.post("/api/approvals/{approval_id}/decide")
 def api_decide(approval_id: int, body: ApprovalIn):
     try:

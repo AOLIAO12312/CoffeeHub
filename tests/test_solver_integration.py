@@ -83,6 +83,13 @@ def test_framework_api_returns_plans_and_confirms_the_matching_estimate(seeded):
         response = client.post("/api/events", json={"text": "店长，我周六早班能请个假吗？", "employee_id": "EMP002"})
         assert response.status_code == 200, response.text
         case = response.json()["case"]
+        assert case["leave_status"] == "SUBMITTED"
+        assert not case["gaps"] and not case["candidates"] and not case["pending"]
+        assert not case["change"]
+        response = client.post(f"/api/cases/{case['case_id']}/leave/decide", json={"decision": "approve"})
+        assert response.status_code == 200, response.text
+        case = response.json()["case"]
+        assert case["leave_status"] == "APPROVED"
         eligible = [option for option in case["candidates"] if option["eligibility"] == "ELIGIBLE"]
         assert [option["employee_id"] for option in eligible] == ["EMP008", "EMP009"]
         assert {option["score_detail"]["solver"]["method"] for option in eligible} == {"cp_sat"}
@@ -101,8 +108,8 @@ def test_framework_api_returns_plans_and_confirms_the_matching_estimate(seeded):
         assert final["change"]["cost_delta_cents"] == eligible[1]["score_detail"]["solver"]["net_cost_delta_cents"]
 
 
-def test_confirmation_rechecks_live_candidate_eligibility(seeded):
-    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+def test_confirmation_rechecks_live_candidate_eligibility(seeded, approved_leave):
+    case = approved_leave("店长，我周六早班能请个假吗？", "EMP002")
     with closing(db.connect()) as conn:
         conn.execute("UPDATE employee SET status = 'RESIGNED' WHERE employee_id = 'EMP008'")
     updated = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
@@ -111,7 +118,7 @@ def test_confirmation_rechecks_live_candidate_eligibility(seeded):
         assert conn.execute("SELECT COUNT(*) FROM schedule_change").fetchone()[0] == 0
 
 
-def test_multiple_missing_people_go_to_manual_coordination(seeded):
+def test_multiple_missing_people_go_to_manual_coordination(seeded, approved_leave):
     with closing(db.connect()) as conn:
         conn.execute("""
             UPDATE shift_requirement SET min_count = min_count + 1
@@ -119,7 +126,7 @@ def test_multiple_missing_people_go_to_manual_coordination(seeded):
                  SELECT shift_id FROM shift WHERE business_date = ? AND template_code = 'MORNING'
              )
         """, (config.DEMO_BUSINESS_DATE,))
-    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    case = approved_leave("店长，我周六早班能请个假吗？", "EMP002")
     assert case["status"] == "ESCALATED"
     assert case["pending"] is None
     assert any(gap["gap_count"] > 1 for gap in case["gaps"])

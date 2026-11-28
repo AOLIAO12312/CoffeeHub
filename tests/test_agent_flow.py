@@ -17,9 +17,9 @@ def _reset():
         conn.close()
 
 
-def test_scenario1_decline_then_accept():
+def test_scenario1_decline_then_accept(approved_leave):
     _reset()
-    case = agent.start_leave_event(
+    case = approved_leave(
         "店长，我明早有课，周六早班（7点到11点）来不了了，能请个假吗？",
         "EMP002",
     )
@@ -65,10 +65,10 @@ def test_scenario3_emergency_and_approval():
     assert all(g["status"] == "FILLED" for g in case["gaps"])
 
 
-def test_emp010_midday_leave_creates_cashier_gap():
+def test_emp010_midday_leave_creates_cashier_gap(approved_leave):
     """EMP010 郑爽周六中午请假：午间配置了 1 名收银，应该产生收银缺口并找到 EMP007。"""
     _reset()
-    case = agent.start_leave_event("店长，我周六中午能请个假吗？", "EMP010")
+    case = approved_leave("店长，我周六中午能请个假吗？", "EMP010")
     assert case["status"] == "NEGOTIATING"
     assert len(case["gaps"]) == 1
     assert case["gaps"][0]["role_label"] == "收银点单"
@@ -81,10 +81,10 @@ def test_emp010_midday_leave_creates_cashier_gap():
     assert [i["employee_id"] for i in case["change"]["items"]] == ["EMP010", "EMP007"]
 
 
-def test_no_gap_leave_is_still_recorded():
+def test_no_gap_leave_is_still_recorded(approved_leave):
     """请假不影响最低配置时，不应 400 丢弃事件；应记录请假并给出‘无需补位’原因。"""
     _reset()
-    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP010")
+    case = approved_leave("店长，我周六早班能请个假吗？", "EMP010")
     assert case["status"] == "RESOLVED"
     assert case["gaps"] == []
     assert "无需补位" in (case["summary"] or "")
@@ -101,11 +101,11 @@ def test_no_gap_leave_is_still_recorded():
         conn.close()
 
 
-def test_two_simultaneous_leaves_do_not_double_book_candidate():
+def test_two_simultaneous_leaves_do_not_double_book_candidate(approved_leave):
     """两次请假同时存在时，不能把同一候选人同时通知给两个事件；先接受的先落地，后一个自动顺延/补齐。"""
     _reset()
-    first = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
-    second = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP004")
+    first = approved_leave("店长，我周六早班能请个假吗？", "EMP002")
+    second = approved_leave("店长，我周六早班能请个假吗？", "EMP004")
     assert first["pending"]["employee_id"] != second["pending"]["employee_id"]
     assert first["pending"]["employee_name"] == "孙丽"
     assert second["pending"]["employee_name"] == "吴强"
@@ -136,9 +136,9 @@ def _case(case_id: int):
         conn.close()
 
 
-def test_senior_leave_uses_qualified_candidate_for_both_coverage_rules():
+def test_senior_leave_uses_qualified_candidate_for_both_coverage_rules(approved_leave):
     _reset()
-    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP001")
+    case = approved_leave("店长，我周六早班能请个假吗？", "EMP001")
     assert case["pending"]["employee_id"] == "EMP009"
     assert len(case["gaps"]) == 2
     case = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
