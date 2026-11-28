@@ -423,6 +423,14 @@ def solve(request: SolveRequest) -> SolveResult:
     return _run_solver(request, slots, original)
 
 
+def _load_cp_sat():
+    try:
+        from ortools.sat.python import cp_model
+    except (ImportError, OSError) as error:
+        raise SolverExecutionError("could not load the scheduling backend") from error
+    return cp_model
+
+
 def _run_solver(request: SolveRequest, slots: list[int], original: set[tuple[str, int]], *,
                 excluded: tuple[frozenset[PlanKey], ...] = (),
                 distinct_by: DistinctBy = "added_employees", deadline: float | None = None) -> SolveResult:
@@ -441,6 +449,7 @@ def solve_alternatives(request: SolveRequest, *, max_plans: int = 3,
     if distinct_by not in ("added_employees", "assignments"):
         raise InvalidSolveRequest("distinct_by", "expected added_employees or assignments")
     slots, original = _validate(request)
+    _load_cp_sat()
     deadline = monotonic() + request.time_limit_seconds
     results: list[SolveResult] = []
     excluded: list[frozenset[PlanKey]] = []
@@ -914,7 +923,7 @@ def _exclude_plans(context: _ScheduleExpressions, excluded: tuple[frozenset[Plan
 def _solve(request: SolveRequest, slots: list[int], original: set[tuple[str, int]], *,
            excluded: tuple[frozenset[PlanKey], ...], distinct_by: DistinctBy,
            deadline: float | None) -> SolveResult:
-    from ortools.sat.python import cp_model
+    cp_model = _load_cp_sat()
 
     model = cp_model.CpModel()
     context = _model_schedule(model, request, slots, original)
@@ -933,6 +942,8 @@ def _solve(request: SolveRequest, slots: list[int], original: set[tuple[str, int
         if time_left <= 0:
             break
         solver = cp_model.CpSolver()
+        if len(context.assignments) <= 256:
+            solver.parameters.num_workers = 1
         solver.parameters.max_time_in_seconds = time_left
         status = solver.solve(model)
         if status == cp_model.INFEASIBLE:

@@ -9,7 +9,12 @@ from . import config
 from .solver_adapter import rank_single_gap
 
 CANDIDATE_SQL = """
-WITH g AS (
+WITH requested_gap AS (
+    SELECT gap_id, case_id, gap_minutes, gap_count, shift_id, requirement_id,
+           COALESCE(:window_start_at, window_start_at) AS window_start_at,
+           COALESCE(:window_end_at, window_end_at) AS window_end_at
+      FROM coverage_gap WHERE gap_id = :gap_id
+), g AS (
     SELECT gap.gap_id, gap.case_id, gap.gap_minutes, gap.gap_count,
            gap.window_start_at, gap.window_end_at,
            s.shift_id, s.store_id, s.business_date,
@@ -19,11 +24,10 @@ WITH g AS (
            CAST(strftime('%w', s.business_date) AS INTEGER) AS raw_weekday,
            CAST(ROUND((julianday(gap.window_end_at) - julianday(gap.window_start_at)) * 1440) AS INTEGER)
                AS window_minutes
-    FROM coverage_gap gap
+    FROM requested_gap gap
     JOIN shift s             ON s.shift_id = gap.shift_id
     JOIN schedule_period sp  ON sp.period_id = s.period_id
     JOIN shift_requirement r ON r.requirement_id = gap.requirement_id
-    WHERE gap.gap_id = :gap_id
 ),
 cand AS (
     SELECT
@@ -139,8 +143,10 @@ def _iso_weekday(business_date: str) -> int:
     return datetime.strptime(business_date, "%Y-%m-%d").isoweekday()
 
 
-def candidate_rows(db, gap_id: int) -> list[dict[str, Any]]:
-    rows = [dict(r) for r in db.execute(CANDIDATE_SQL, {"gap_id": gap_id}).fetchall()]
+def candidate_rows(db, gap_id: int, start_at: str | None = None,
+                   end_at: str | None = None) -> list[dict[str, Any]]:
+    params = {"gap_id": gap_id, "window_start_at": start_at, "window_end_at": end_at}
+    rows = [dict(r) for r in db.execute(CANDIDATE_SQL, params).fetchall()]
     for row in rows:
         row["iso_weekday"] = _iso_weekday(row["business_date"])
     return rows
@@ -248,7 +254,9 @@ def evaluate_gap(db, gap_id: int, weights: dict[str, float]) -> tuple[list[dict]
         row["total_score"] = total
         row["score_detail"] = detail
         row["cost_estimate_cents"] = cost
-    if eligible and eligible[0]["gap_count"] == 1:
+    if (eligible and eligible[0]["gap_count"] == 1
+            and eligible[0]["window_minutes"] % config.PLANNING_SLOT_MINUTES == 0
+            and eligible[0]["window_minutes"] >= config.MIN_REPLACEMENT_HOURS * 60):
         eligible = rank_single_gap(eligible)
     else:
         eligible.sort(key=lambda r: (-r["total_score"], r["cost_estimate_cents"], r["employee_id"]))

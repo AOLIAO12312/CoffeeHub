@@ -5,6 +5,7 @@ from datetime import date
 import logging
 from typing import Any
 
+from . import config
 from .solver import (
     Employee, Interval, InvalidSolveRequest, LinearBound, ObjectiveSpec, SolveRequest, SolverExecutionError,
     solve_alternatives,
@@ -26,27 +27,40 @@ def rank_single_gap(eligible: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not eligible:
         return []
 
-    # SQL has checked each employee against the real minutes, role and work limits.
-    # The model's one binary choice represents taking the entire interval, with its exact marginal cost.
+    # SQL has checked the full interval. Make a whole-shift alternative a special case
+    # of the same hourly assignment model, then evaluate its exact marginal cost.
     ordered_by_id = sorted(eligible, key=lambda row: row["employee_id"])
-    slot = Interval(0, 1)
+    hours = eligible[0]["window_minutes"] // config.PLANNING_SLOT_MINUTES
+    window = Interval(0, hours)
+    whole_shift = tuple(
+        LinearBound({"metric": "add", "terms": [
+            {"metric": "assignment_sum", "employee_id": row["employee_id"]},
+            _weighted_assignment(row["employee_id"], -hours),
+        ]}, "==", 0)
+        for row in ordered_by_id
+    )
     request = SolveRequest(
         store_id=eligible[0]["store_id"],
         work_date=date.fromisoformat(eligible[0]["business_date"]),
-        windows=(slot,),
+        windows=(window,),
         employees=tuple(
             Employee(row["employee_id"], frozenset(), row["employment_type"] == "PART_TIME",
-                     (slot,), row["cost_estimate_cents"], row["cost_estimate_cents"], 1, 1, 1)
+                     (window,), 0, 0, hours, hours, hours)
             for row in ordered_by_id
         ),
         original=(),
-        constraints=(LinearBound({"metric": "assignment_sum"}, "==", 1, "one-whole-gap-replacement"),),
+        constraints=whole_shift + (
+            LinearBound({"metric": "assignment_sum"}, "==", hours, "one-whole-gap-replacement"),
+        ),
         objectives=(
             ObjectiveSpec({"metric": "add", "terms": [
                 _weighted_assignment(row["employee_id"], -round(row["total_score"] * 100))
                 for row in ordered_by_id
             ]}, priority=1),
-            ObjectiveSpec({"metric": "payroll_delta"}, priority=2),
+            ObjectiveSpec({"metric": "add", "terms": [
+                _weighted_assignment(row["employee_id"], row["cost_estimate_cents"])
+                for row in ordered_by_id
+            ]}, priority=2),
             ObjectiveSpec({"metric": "add", "terms": [
                 _weighted_assignment(row["employee_id"], index) for index, row in enumerate(ordered_by_id)
             ]}, priority=3),

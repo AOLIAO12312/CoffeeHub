@@ -91,6 +91,21 @@ def main() -> int:
         print("EMP010 midday gap OK, pending:", pending_name)
         page.screenshot(path="ui-smoke-emp010.png", full_page=True)
 
+        page.locator("[data-preset=relay]").click()
+        page.get_by_role("heading", name="小时接力", exact=True).wait_for(timeout=60_000)
+        assert page.get_by_text("07:00–09:00 · 孙丽（EMP008）", exact=True).count() >= 1
+        page.locator("[data-action=reply][data-reply=accept]").click()
+        page.wait_for_function(
+            "document.querySelector('.pending-name')?.textContent?.includes('王芳')",
+            timeout=60_000,
+        )
+        assert page.locator(".change-card").count() == 0
+        page.locator("[data-action=reply][data-reply=accept]").click()
+        page.wait_for_selector(".change-card", timeout=60_000)
+        assert "接力" in page.locator(".change-card .change-sub").inner_text()
+        assert page.locator(".change-card .change-item").count() == 3
+        print("hourly relay confirms both segments before writing")
+
         browser.close()
 
     if errors:

@@ -112,6 +112,15 @@ def api_demo_extreme():
     return {"case": case, "state": _state(case.get("case_id"))}
 
 
+@app.post("/api/demo/relay")
+def api_demo_relay():
+    try:
+        case = agent.start_relay_demo()
+    except agent.AgentError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"case": case, "state": _state(case.get("case_id"))}
+
+
 class ApprovalIn(BaseModel):
     decision: str
     comment: str | None = None

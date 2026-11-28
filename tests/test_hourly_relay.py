@@ -1,0 +1,136 @@
+from contextlib import closing
+
+import pytest
+from fastapi.testclient import TestClient
+
+from coffeehub import agent, config, db, relay
+from coffeehub.api import app
+from coffeehub.llm import llm
+
+
+@pytest.fixture
+def seeded(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "relay.db")
+    monkeypatch.setattr(llm, "enabled", False)
+    db.init_db(reset=True)
+
+
+@pytest.mark.parametrize("minimum", (1, 2))
+def test_relay_waits_for_all_confirmations_before_writing(seeded, monkeypatch, minimum):
+    monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", minimum)
+    with TestClient(app) as client:
+        response = client.post("/api/demo/relay")
+        assert response.status_code == 200, response.text
+        case = response.json()["case"]
+        plan = case["ranking_profile"]["relay"]
+        assert case["strategy"] == "SPLIT_RELAY"
+        assert plan["slot_minutes"] == 60 and plan["minimum_hours"] == minimum
+        assert len(plan["plans"]) == 3
+        segments = plan["plans"][0]["segments"]
+        assert [(item["start_local"], item["end_local"]) for item in segments] == [
+            ("07:00", "09:00"), ("09:00", "11:00"),
+        ]
+        endpoint = f"/api/cases/{case['case_id']}/reply"
+        response = client.post(endpoint, json={"option_id": case["pending"]["option_id"], "reply": "accept"})
+        assert response.status_code == 200, response.text
+        case = response.json()["case"]
+        assert case["status"] == "PARTIALLY_FILLED"
+        assert case["change"] is None
+        with closing(db.connect()) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM assignment WHERE source = 'SPLIT'").fetchone()[0] == 0
+
+        response = client.post(endpoint, json={"option_id": case["pending"]["option_id"], "reply": "accept"})
+        assert response.status_code == 200, response.text
+        case = response.json()["case"]
+        change = case["change"]
+        assert case["status"] == "RESOLVED" and change["change_type"] == "SPLIT_RELAY"
+        assert len(change["items"]) == 3
+        assert change["minutes_delta"] == 0
+        assert change["cost_delta_cents"] == sum(item["cost_delta_cents"] for item in change["items"])
+        assert case["gaps"][0]["status"] == "FILLED"
+        with closing(db.connect()) as conn:
+            rows = conn.execute("SELECT planned_minutes FROM assignment WHERE source = 'SPLIT'").fetchall()
+            assert [row["planned_minutes"] for row in rows] == [120, 120]
+            deficit = conn.execute("""
+                SELECT MAX(gap_count) FROM v_shift_requirement_coverage WHERE shift_id = ?
+            """, (case["gaps"][0]["shift_id"],)).fetchone()[0]
+            assert deficit == 0
+
+
+@pytest.mark.parametrize("minimum", (1, 2))
+def test_one_hour_segment_is_feasible_only_with_the_one_hour_minimum(seeded, monkeypatch, minimum):
+    monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", minimum)
+    with closing(db.connect()) as conn:
+        conn.executemany("""
+            INSERT INTO availability
+                (employee_id, specific_date, start_time, end_time, availability_type)
+            VALUES (?, ?, ?, ?, 'UNAVAILABLE')
+        """, [
+            ("EMP008", config.DEMO_BUSINESS_DATE, "08:00", "11:00"),
+            ("EMP009", config.DEMO_BUSINESS_DATE, "07:00", "08:00"),
+            ("EMP003", config.DEMO_BUSINESS_DATE, "07:00", "11:00"),
+        ])
+    case = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    plan = case["ranking_profile"]["relay"]
+    if minimum == 2:
+        assert case["status"] == "ESCALATED"
+        assert case["pending"] is None
+        assert plan["status"] == "INFEASIBLE"
+    else:
+        assert case["strategy"] == "SPLIT_RELAY"
+        assert [item["minutes"] for item in plan["plans"][0]["segments"]] == [60, 180]
+
+
+def test_replanning_after_decline_preserves_the_accepted_segment(seeded, monkeypatch):
+    monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", 2)
+    case = agent.start_relay_demo()
+    first_id = case["pending"]["option_id"]
+    case = agent.reply_to_candidate(case["case_id"], first_id, "accept")
+    assert case["pending"]["employee_id"] == "EMP003"
+    case = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "decline")
+    assert case["pending"]["employee_id"] == "EMP009"
+    approved = case["ranking_profile"]["relay"]["plans"][0]["segments"][0]
+    assert (approved["option_id"], approved["start_local"], approved["end_local"]) == (first_id, "07:00", "09:00")
+    assert case["change"] is None
+    accepted = [item["employee_id"] for item in case["negotiations"] if item["status"] == "ACCEPTED"]
+    assert accepted == ["EMP008"]
+    case = agent.reply_to_candidate(case["case_id"], case["pending"]["option_id"], "accept")
+    assert case["status"] == "RESOLVED"
+    assert {item["employee_id"] for item in case["change"]["items"] if item["action"] == "ADD"} == {
+        "EMP008", "EMP009",
+    }
+
+
+def test_coverage_counts_people_at_the_same_time_and_preserves_existing_db(seeded):
+    with closing(db.connect()) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM assignment").fetchone()[0]
+        conn.execute("PRAGMA user_version = 0")
+    db.init_db(reset=False)
+    with closing(db.connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM assignment").fetchone()[0] == count
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    case = agent.start_relay_demo()
+    gap = case["gaps"][0]
+    segment = case["ranking_profile"]["relay"]["plans"][0]["segments"][0]
+    with closing(db.connect()) as conn:
+        conn.execute("""
+            INSERT INTO assignment
+                (shift_id, employee_id, planned_start_at, planned_end_at, planned_minutes,
+                 hourly_rate_cents_snapshot, employment_type_snapshot, status, source)
+            SELECT ?, employee_id, ?, ?, ?, hourly_rate_cents, employment_type, 'CONFIRMED', 'SPLIT'
+              FROM employee WHERE employee_id = ?
+        """, (gap["shift_id"], segment["start_at"], segment["end_at"], segment["minutes"],
+              segment["employee_id"]))
+        cover = conn.execute("SELECT gap_count FROM v_shift_requirement_coverage WHERE requirement_id = ?",
+                             (gap["requirement_id"],)).fetchone()[0]
+        assert cover == 1
+
+
+def test_hour_grid_preserves_the_actual_start_time_and_rejects_short_remainders(monkeypatch):
+    monkeypatch.setattr(config, "MIN_REPLACEMENT_HOURS", 1)
+    assert relay.hourly_slots("2026-11-28T04:30:00Z", "2026-11-28T06:30:00Z") == (
+        ("2026-11-28T04:30:00Z", "2026-11-28T05:30:00Z"),
+        ("2026-11-28T05:30:00Z", "2026-11-28T06:30:00Z"),
+    )
+    assert not relay.applicable("2026-11-28T04:00:00Z", "2026-11-28T05:30:00Z")

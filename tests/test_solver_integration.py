@@ -68,7 +68,8 @@ def test_multiple_plans_keep_real_infeasibility_and_unknown_statuses():
 def test_adapter_compares_four_whole_shift_replacements_in_proven_order():
     eligible = [
         {"employee_id": name, "total_score": score, "cost_estimate_cents": cost, "score_detail": {},
-         "store_id": "test", "business_date": "2026-11-28", "employment_type": "PART_TIME"}
+         "store_id": "test", "business_date": "2026-11-28", "employment_type": "PART_TIME",
+         "window_minutes": 240}
         for name, score, cost in (("B", 80, 1700), ("C", 82, 1700), ("A", 82, 1700), ("D", 80, 900))
     ]
     ranked = rank_single_gap(eligible)
