@@ -112,7 +112,8 @@ class DeepSeekClient:
 门店：{context['store']['store_name']}（{context['store']['store_id']}）。
 可选员工：
 {employees}
-可选班次（本周）：
+目标排班日期：{context['business_date']}
+可选班次：
 {shifts}{hint}
 
 员工消息：
@@ -121,7 +122,7 @@ class DeepSeekClient:
 要求：
 1. 优先从消息中识别员工；若消息没写员工，使用系统提示员工；都没有则 employee_id 为 null。
 2. business_date 必须是可选班次中的日期；template_code 必须是 MORNING/MIDDAY/EVENING/CLOSE 之一。
-3. start_local/end_local 表示实际缺勤区间，使用 24 小时制 HH:MM。明确提前离岗时，从离岗时间到班次结束。后续预约时间不用于计算缺勤时段。只有整班请假才使用整班起止。
+3. start_local/end_local 表示实际缺勤区间，使用 24 小时制 HH:MM。「9 点多到」「9 点才到岗」表示从班次开始到 09:00 缺勤。提前离岗表示从离岗时间到班次结束。后续预约时间不用于计算缺勤时段。只有整班请假才使用整班起止。
 4. 若无法确定，confidence 设低，但不要编造不存在的员工或日期。
 只输出 JSON。"""
         content, meta = self._chat(

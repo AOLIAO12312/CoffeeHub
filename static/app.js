@@ -602,8 +602,10 @@
     try {
       const res = await api("/api/events", "POST", { text, employee_id: employee });
       state.data = res.state;
+      state.selectedDate = res.case.business_date;
       render(res.state);
-      toast("事件已受理，智能体已定位缺口并发出候选通知");
+      const { start_local, end_local } = res.case.payload;
+      toast(`已记录 ${res.case.business_date} ${start_local}–${end_local} 请假`);
     } catch (err) {
       toast(err.message, true);
     } finally {

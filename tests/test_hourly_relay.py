@@ -190,3 +190,39 @@ def test_early_departure_without_a_time_requires_clarification(seeded):
         agent.start_leave_event("店长，我周六早班想早点走，能请假吗？", "EMP002")
     with closing(db.connect()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM leave_request").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("model_reverses_interval", (False, True))
+def test_wednesday_late_arrival_only_marks_absence_before_arrival(seeded, monkeypatch, model_reverses_interval):
+    if model_reverses_interval:
+        def parse_leave(text, context, hint):
+            assert context["business_date"] == "2026-11-25"
+            assert {shift["business_date"] for shift in context["shifts"]} == {"2026-11-25"}
+            return {"data": {"employee_id": "EMP002", "business_date": "2026-11-28",
+                             "template_code": "MORNING", "start_local": "09:00",
+                             "end_local": "11:00"}, "meta": {}}
+
+        monkeypatch.setattr(llm, "parse_leave", parse_leave)
+    with TestClient(app) as client:
+        response = client.post("/api/events", json={
+            "text": "李雷：店长，我不太舒服，周三上午9点多到",
+        })
+        assert response.status_code == 200, response.text
+    body = response.json()
+    case = body["case"]
+    assert case["business_date"] == "2026-11-25"
+    assert case["payload"]["employee_id"] == "EMP002"
+    assert (case["payload"]["start_local"], case["payload"]["end_local"]) == ("07:00", "09:00")
+    assert all(gap["end_local"] <= "09:00" for gap in case["gaps"])
+    days = body["state"]["shifts_by_date"]
+    wednesday = next(s for s in days["2026-11-25"] if s["template_code"] == "MORNING")
+    segments = [(a["start_local"], a["end_local"], a["on_leave"])
+                for a in wednesday["assignments"] if a["employee_id"] == "EMP002"]
+    assert segments == [("07:00", "09:00", 1), ("09:00", "11:00", 0)]
+    saturday = next(s for s in days["2026-11-28"] if s["template_code"] == "MORNING")
+    assert any(a["employee_id"] == "EMP002" and not a["on_leave"] for a in saturday["assignments"])
+
+
+def test_late_arrival_without_a_time_requires_clarification(seeded):
+    with pytest.raises(agent.AgentError, match="确认几点到岗"):
+        agent.start_leave_event("李雷：周三上午我会晚点到", None)

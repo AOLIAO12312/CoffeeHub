@@ -150,6 +150,20 @@ def _weekly_load(db, employee_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 # 事件解析（LLM 优先，规则兜底）
 # ---------------------------------------------------------------------------
+def _leave_business_date(text: str) -> str:
+    weekdays = {
+        "日" if day == "天" else day
+        for day in re.findall(r"(?:周|星期|礼拜)([一二三四五六日天])", text)
+    }
+    if len(weekdays) > 1:
+        raise AgentError("消息中有多个星期日期，请确认要调整哪一天的排班。")
+    if weekdays:
+        offset = "一二三四五六日".index(weekdays.pop())
+        week_start = datetime.strptime(config.DEMO_WEEK_START, "%Y-%m-%d").date()
+        return (week_start + timedelta(days=offset)).isoformat()
+    return config.DEMO_BUSINESS_DATE
+
+
 def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dict[str, Any]:
     text = text or ""
     employees = context["employees"]
@@ -166,15 +180,15 @@ def _fallback_parse(text: str, context: dict[str, Any], hint: str | None) -> dic
         template = "EVENING"
     elif any(k in text for k in ("闭店", "打烊")):
         template = "CLOSE"
-    elif any(k in text for k in ("早班", "早上", "早高峰")):
+    elif any(k in text for k in ("早班", "早上", "早高峰", "上午")):
         template = "MORNING"
     shift = next((s for s in context["shifts"] if s["template_code"] == template),
                  context["shifts"][0])
-    leave_type = "SICK" if "病" in text else "PERSONAL"
+    leave_type = "SICK" if any(k in text for k in ("病", "不舒服", "不太舒服")) else "PERSONAL"
     confidence = 0.55 if hint else 0.45
     return {
         "employee_id": employee_id,
-        "business_date": config.DEMO_BUSINESS_DATE,
+        "business_date": context["business_date"],
         "template_code": shift["template_code"],
         "start_local": shift["start_local"],
         "end_local": shift["end_local"],
@@ -192,11 +206,9 @@ def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
         employee_id = hint if hint in employees else None
     if not employee_id:
         raise AgentError("没有识别出请假员工，请在消息中写明员工编号/姓名")
-    business_date = data.get("business_date") or config.DEMO_BUSINESS_DATE
-    if business_date != config.DEMO_BUSINESS_DATE:
-        business_date = config.DEMO_BUSINESS_DATE
+    business_date = context["business_date"]
     template = data.get("template_code") or "MORNING"
-    if re.search("早班|早高峰", text):
+    if re.search("早班|早高峰|上午|早上", text):
         template = "MORNING"
     shift = next((s for s in context["shifts"] if s["template_code"] == template), None)
     if not shift:
@@ -210,18 +222,27 @@ def _normalize_parse(data: dict[str, Any], context: dict[str, Any],
 
     start_local = _hhmm(data.get("start_local"), shift["start_local"])
     end_local = _hhmm(data.get("end_local"), shift["end_local"])
-    # A departure time is the start of the absence. Appointment times are not departure times.
-    departure = re.search(
-        r'(?<!\d)([01]?\d|2[0-3])\s*(?:[:：]([0-5]\d)|点\s*(半|[0-5]?\d分)?)[\s]*(?:左右)?'
-        r'(?:想|要|得|就|提前|先|需要|准备|想要){0,3}(?:离开|走|下班)',
+    clock = r"(?<!\d)([01]?\d|2[0-3])\s*(?:[:：]([0-5]\d)|点\s*(半|[0-5]?\d分)?)\s*(?:左右|多)?\s*"
+    departure = re.search(clock + r"(?:想|要|得|就|提前|先|需要|准备){0,3}(?:离开|走|下班)", text)
+    arrival = re.search(
+        clock + r"(?:才|才能|能|会|再|可以|左右)*\s*"
+        r"(?:到(?:岗|店|公司|门店)|来上班|上班|打卡|[到来](?!\w))",
         text,
     )
-    if departure:
-        hour, digits, minute = departure.groups()
+    if arrival and departure:
+        raise AgentError("消息中同时有到岗和离岗时间，请确认要请假的起止时间。")
+    if arrival or departure:
+        hour, digits, minute = (arrival or departure).groups()
         minutes = int(digits or (30 if minute == "半" else (minute or "0").rstrip("分")))
-        start_local, end_local = f"{int(hour):02d}:{minutes:02d}", shift["end_local"]
+        time_local = f"{int(hour):02d}:{minutes:02d}"
+        if arrival:
+            start_local, end_local = shift["start_local"], time_local
+        else:
+            start_local, end_local = time_local, shift["end_local"]
     elif re.search("早点走|早退|提前(?:走|离开|下班)", text):
         raise AgentError("请确认几点离开，例如 10:00 离开。")
+    elif re.search("迟到|晚点(?:到|来|上班)", text):
+        raise AgentError("请确认几点到岗，例如 09:00 到岗。")
     if not (shift["start_local"] <= start_local < end_local <= shift["end_local"]):
         raise AgentError("请假时段超出所选班次，请确认班次和请假时间。")
     leave_type = str(data.get("leave_type") or "PERSONAL").upper()
@@ -1024,7 +1045,10 @@ def _escalate_case(db, case: dict[str, Any], gaps: list[dict[str, Any]],
 def start_leave_event(text: str, employee_hint: str | None = None) -> dict[str, Any]:
     db = connect()
     try:
-        context = repo.build_llm_context(db)
+        business_date = _leave_business_date(text)
+        context = repo.build_llm_context(db, business_date)
+        if not context["shifts"]:
+            raise AgentError(f"{business_date} 没有已配置的班次，请确认排班日期。")
         parse_meta: dict[str, Any] = {"source": "fallback", "model": None}
         parse_error = None
         raw_parse: dict[str, Any]

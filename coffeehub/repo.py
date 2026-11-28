@@ -45,7 +45,7 @@ def employees_context(db) -> list[dict[str, Any]]:
     return dict_rows(rows)
 
 
-def shifts_context(db) -> list[dict[str, Any]]:
+def shifts_context(db, business_date: str) -> list[dict[str, Any]]:
     rows = all_rows(db, """
         SELECT s.shift_id, s.business_date, s.template_code, s.start_at, s.end_at,
                t.template_name AS name,
@@ -55,17 +55,18 @@ def shifts_context(db) -> list[dict[str, Any]]:
             ON t.store_id = s.store_id AND t.template_code = s.template_code
          WHERE s.store_id = ? AND s.business_date = ?
          ORDER BY s.start_at
-    """, (config.DEMO_STORE_ID, config.DEMO_BUSINESS_DATE))
+    """, (config.DEMO_STORE_ID, business_date))
     return dict_rows(rows)
 
 
-def build_llm_context(db) -> dict[str, Any]:
+def build_llm_context(db, business_date: str | None = None) -> dict[str, Any]:
+    business_date = business_date or config.DEMO_BUSINESS_DATE
     return {
         "store": get_store(db),
         "period": get_period(db),
-        "business_date": config.DEMO_BUSINESS_DATE,
+        "business_date": business_date,
         "employees": employees_context(db),
-        "shifts": shifts_context(db),
+        "shifts": shifts_context(db, business_date),
     }
 
 
