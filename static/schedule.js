@@ -82,7 +82,7 @@
   function chip(assignment) {
     const typeClass = assignment.employment_type === "PART_TIME" ? "pt" : "";
     const source = assignment.source;
-    const sourceClass = source === "REPLACEMENT" ? "replacement" : source === "BORROW" ? "borrow" : "";
+    const sourceClass = ["REPLACEMENT", "SPLIT"].includes(source) ? "replacement" : source === "BORROW" ? "borrow" : "";
     const leaveClass = assignment.on_leave ? "on-leave" : "";
     const tag = assignment.on_leave
       ? `<span class="tag-mini lev">请假</span>`
@@ -131,6 +131,8 @@
     $("#shift-view").innerHTML = html;
   }
 
+  const hourClock = (ms) => new Date(ms + 28800000).toISOString().slice(11, 16);
+
   function renderShiftCell(shift, date) {
     if (!shift) return `<div class="matrix-cell empty"><div class="cell-empty">该日无此班次</div></div>`;
     const assignments = shift.assignments || [];
@@ -145,9 +147,14 @@
     } else {
       reqHtml = `<span class="cell-req">未配置需求</span>`;
     }
-    const chips = assignments.length
-      ? assignments.map(chip).join("")
-      : `<div class="cell-empty">暂无排班</div>`;
+    let chips = "";
+    const end = Date.parse(shift.end_at);
+    for (let from = Date.parse(shift.start_at); from < end; from += 3600000) {
+      const to = Math.min(from + 3600000, end);
+      const staff = assignments.filter((a) => Date.parse(a.planned_start_at) < to && Date.parse(a.planned_end_at) > from);
+      chips += `<div class="matrix-hour"><div class="cell-empty">${hourClock(from)}–${hourClock(to)}</div>
+        <div>${staff.map(chip).join("") || '<span class="cell-empty">暂无排班</span>'}</div></div>`;
+    }
     return `<div class="matrix-cell ${gap ? "has-gap" : ""}">
       <div class="cell-head">${reqHtml || `<span class="cell-req">—</span>`}${gap ? `<span class="badge red">缺${gap}</span>` : ""}</div>
       <div>${chips}</div>
@@ -208,13 +215,18 @@
       return `<div class="matrix-cell emp-cell"><div class="emp-cell-empty">休</div></div>`;
     }
     const leave = list.some((a) => a.on_leave);
-    const shifts = list.map((a) => {
+    const shifts = list.flatMap((a) => {
       const cls = TPL_CLASS[a.template_code] || "";
-      const tag = a.on_leave ? "请假" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
-      return `<div class="emp-shift ${cls} ${a.on_leave ? "leave" : ""}">
+      const tag = a.on_leave ? "请假" : a.source === "SPLIT" ? "接力" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
+      const blocks = [];
+      const end = Date.parse(a.planned_end_at);
+      for (let from = Date.parse(a.planned_start_at); from < end; from += 3600000) {
+        blocks.push(`<div class="emp-shift ${cls} ${a.on_leave ? "leave" : ""}">
         <span class="code">${TPL_SHORT[a.template_code] || a.template_code}${tag ? ` · ${tag}` : ""}</span>
-        <span class="time">${esc(a.start_local)}-${esc(a.end_local)}</span>
-      </div>`;
+        <span class="time">${hourClock(from)}–${hourClock(Math.min(from + 3600000, end))}</span>
+      </div>`);
+      }
+      return blocks;
     }).join("");
     return `<div class="matrix-cell emp-cell ${leave ? "has-gap" : ""}">${shifts}</div>`;
   }

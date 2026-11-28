@@ -85,7 +85,13 @@
     return data;
   }
 
+  function needsApproval(ev) {
+    return ev.leave_status === "SUBMITTED" || ev.plan?.approval_status === "PENDING";
+  }
+
   function statusOf(ev) {
+    if (ev.leave_status === "SUBMITTED") return { text: "待主管审批请假", tone: "amber" };
+    if (ev.leave_status === "REJECTED") return { text: "请假已拒绝", tone: "badge-soft" };
     const approvalStatus = ev.plan?.approval_status || ev.plan?.approval?.status;
     if (approvalStatus === "PENDING") return { text: "待店长审批", tone: "red" };
     if (ev.pending) return { text: "待员工回复", tone: "amber" };
@@ -146,7 +152,7 @@
   function renderKpis() {
     const total = state.events.length;
     const reply = state.events.filter((e) => e.pending).length;
-    const approval = state.events.filter((e) => e.plan?.approval_status === "PENDING").length;
+    const approval = state.events.filter(needsApproval).length;
     const done = state.events.filter((e) => ["RESOLVED", "CLOSED"].includes(e.case_status)).length;
     $("#kpis").innerHTML = [
       { label: "全部事件", value: total, sub: "请假 / 缺勤 / 换班" },
@@ -163,7 +169,7 @@
 
   function filteredEvents() {
     if (state.filter === "reply") return state.events.filter((e) => e.pending);
-    if (state.filter === "approval") return state.events.filter((e) => e.plan?.approval_status === "PENDING");
+    if (state.filter === "approval") return state.events.filter(needsApproval);
     if (state.filter === "done") return state.events.filter((e) => ["RESOLVED", "CLOSED"].includes(e.case_status));
     return state.events;
   }
@@ -258,6 +264,16 @@
         </div>`);
       });
       html.push(`</div>`);
+    } else if (detail.leave_status === "SUBMITTED") {
+      html.push(`<div class="detail-section">
+        <div class="detail-section-head"><h3>主管审批请假</h3><span class="muted">${esc(payload.start_local || "")}–${esc(payload.end_local || "")}</span></div>
+        <div class="reply-actions">
+          <button class="btn green" data-action="leave-decision" data-decision="approve">同意请假</button>
+          <button class="btn red" data-action="leave-decision" data-decision="reject">拒绝请假</button>
+        </div>
+      </div>`);
+    } else if (detail.leave_status === "REJECTED") {
+      html.push(`<div class="detail-section"><div class="no-action-box">主管已拒绝请假</div></div>`);
     } else {
       html.push(`<div class="detail-section"><div class="no-action-box">该事件未产生可计算缺口：${esc(detail.summary || "请假已记录，岗位配置仍达标")}</div></div>`);
     }
@@ -441,12 +457,28 @@
     }
   }
 
+  async function decideLeave(decision) {
+    const caseId = state.detail?.case_id;
+    if (!caseId) return;
+    setBusy(true, "记录请假审批…");
+    try {
+      await api(`/api/cases/${caseId}/leave/decide`, "POST", { decision });
+      await load(true);
+      toast(decision === "approve" ? "主管已同意请假" : "主管已拒绝请假");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // events
   document.addEventListener("click", (event) => {
     const item = event.target.closest("[data-event]");
     if (item) { selectEvent(Number(item.dataset.event)); return; }
     const btn = event.target.closest("[data-action]");
     if (!btn) return;
+    if (btn.dataset.action === "leave-decision") decideLeave(btn.dataset.decision);
     if (btn.dataset.action === "reply") reply(btn.dataset.option, btn.dataset.reply);
     if (btn.dataset.action === "approve") decide(btn.dataset.approval, "approve");
     if (btn.dataset.action === "reject") decide(btn.dataset.approval, "reject");

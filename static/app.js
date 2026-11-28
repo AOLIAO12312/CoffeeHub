@@ -185,13 +185,36 @@
         const gap = Number(r.gap_count || 0);
         return `<span class="req ${gap ? "gap" : ""}">${esc(r.role_label)} ${r.covered_count}/${r.min_count}${gap ? ` · 缺${gap}` : ""}</span>`;
       }).join("");
-      const staff = (shift.assignments || []).map((a) => {
+      const renderStaff = (a, from, to, slotStart, slotEnd) => {
         const cls = a.employment_type === "PART_TIME" ? "pt" : "";
-        const src = a.on_leave ? "请假" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
-        return `<span class="staff ${cls} ${a.on_leave ? "on-leave" : ""} ${src === "顶班" ? "replacement" : src === "借调" ? "borrow" : ""}">
-          ${esc(a.name)} <span class="empid">${esc(a.employee_id)}</span>${src ? `<span class="src">${src}</span>` : ""}
+        const src = a.on_leave ? "请假" : a.source === "SPLIT" ? "接力" : a.source === "REPLACEMENT" ? "顶班" : a.source === "BORROW" ? "借调" : "";
+        const partial = from !== slotStart || to !== slotEnd;
+        return `<span class="staff ${cls} ${a.on_leave ? "on-leave" : ""} ${src === "顶班" || src === "接力" ? "replacement" : src === "借调" ? "borrow" : ""}">
+          ${esc(a.name)} <span class="empid">${esc(a.employee_id)}</span>${src ? `<span class="src">${src}</span>` : ""}${partial ? `<span class="src">${shiftClock(from)}–${shiftClock(to)}</span>` : ""}
         </span>`;
-      }).join("") || `<span class="shift-empty">暂无排班</span>`;
+      };
+      const slots = [];
+      const shiftEnd = Date.parse(shift.end_at);
+      const assignments = (shift.assignments || []).map((entry) => ({
+        entry, from: Date.parse(entry.planned_start_at), to: Date.parse(entry.planned_end_at),
+      }));
+      for (let start = Date.parse(shift.start_at); start < shiftEnd; start += 3600000) {
+        const end = Math.min(start + 3600000, shiftEnd);
+        const shortages = (shift.gap_segments || []).filter(
+          (g) => Date.parse(g.segment_start) < end && Date.parse(g.segment_end) > start
+        );
+        const staff = assignments.filter(({from, to}) => from < end && to > start)
+          .map(({entry, from, to}) => renderStaff(entry, Math.max(from, start), Math.min(to, end), start, end))
+          .join("");
+        const gapLabels = shortages.map((g) => {
+          const from = Math.max(start, Date.parse(g.segment_start));
+          const to = Math.min(end, Date.parse(g.segment_end));
+          const time = from === start && to === end ? "" : ` · ${shiftClock(from)}–${shiftClock(to)}`;
+          return `<span class="req gap">${esc(g.role_label)} 缺${esc(g.gap_count)}人${time}</span>`;
+        }).join("");
+        slots.push(`<div class="shift-hour"><span class="time">${shiftClock(start)}–${shiftClock(end)}</span>
+          <div class="staff-chips">${staff || '<span class="muted tiny">暂无排班</span>'}${gapLabels}</div></div>`);
+      }
       const gap = Number(shift.gap_count || 0);
       const hasRequirements = (shift.requirements || []).length > 0;
       const statusBadge = gap
@@ -206,10 +229,14 @@
             ${statusBadge}
           </div>
           <div class="req-list">${reqs || `<span class="muted tiny">未配置岗位需求</span>`}</div>
-          <div class="staff-chips">${staff}</div>
+          <div class="shift-hours">${slots.join("")}</div>
           ${gap ? `<div class="shift-gap-hint">⚠ 该班次低于最低配置，需触发补位</div>` : ""}
         </article>`;
     }).join("");
+  }
+
+  function shiftClock(timestamp) {
+    return new Date(timestamp + 8 * 3600000).toISOString().slice(11, 16);
   }
 
   function renderWeek(data) {
@@ -287,12 +314,21 @@
         </div>`;
       return;
     }
-    badge.textContent = STATUS_LABEL[c.status] || c.status;
+    badge.textContent = c.leave_status === "SUBMITTED" ? "待主管审批" :
+      c.leave_status === "REJECTED" ? "请假已拒绝" : STATUS_LABEL[c.status] || c.status;
     badge.className = `badge ${STATUS_TONE[c.status] || "badge-soft"}`;
 
     const html = [];
     html.push(renderCaseBanner(c));
-    if (!c.gaps?.length) {
+    if (c.leave_status === "SUBMITTED") {
+      html.push(`<div class="case-banner">
+        <div class="title">待主管审批请假</div>
+        <div class="reply-actions">
+          <button class="btn green" data-action="leave-decision" data-decision="approve">同意请假</button>
+          <button class="btn red" data-action="leave-decision" data-decision="reject">拒绝请假</button>
+        </div>
+      </div>`);
+    } else if (c.leave_status !== "REJECTED" && !c.gaps?.length) {
       const noRequirement = String(c.summary || "").includes("尚未配置");
       html.push(`<div class="case-banner">
         <div class="title-row"><div class="title">${noRequirement ? "该班次未配置最低岗位需求" : "本次事件未产生可计算缺口"}</div><span class="badge ${noRequirement ? "amber" : "green"}">${noRequirement ? "无法评估缺口" : "无需补位"}</span></div>
@@ -301,7 +337,8 @@
       </div>`);
     }
     if (c.gaps?.length) html.push(renderGaps(c.gaps));
-    if (c.pending) html.push(renderPending(c.pending));
+    if (c.ranking_profile?.relay) html.push(renderRelay(c.ranking_profile.relay));
+    if (c.pending) html.push(renderPending(c.pending, c.strategy === "SPLIT_RELAY"));
     else if (c.status === "NEGOTIATING") html.push(`<div class="muted tiny">等待候选人回复…</div>`);
     if (c.change) html.push(renderChange(c.change));
     if (c.plan) html.push(renderPlan(c.plan));
@@ -320,7 +357,7 @@
       <div class="case-banner">
         <div class="title-row">
           <div class="title">案件 #${c.case_id} · ${esc(c.business_date)}</div>
-          <span class="badge ${STATUS_TONE[c.status] || "badge-soft"}">${esc(STATUS_LABEL[c.status] || c.status)}</span>
+          <span class="badge ${STATUS_TONE[c.status] || "badge-soft"}">${esc(c.strategy === "SPLIT_RELAY" && c.status === "PARTIALLY_FILLED" ? "接力待确认" : STATUS_LABEL[c.status] || c.status)}</span>
         </div>
         <div class="event-text">“${esc(c.event_text || "")}”</div>
         <div class="case-badges">
@@ -345,6 +382,7 @@
         summary = `缺口 ${(out.gaps || []).length} 个：` + (out.gaps || []).map((g) => `${g.role}缺${g.missing}`).join("，");
       } else if (s.tool_name === "rank_candidates") {
         summary = `落库候选 ${out.options ?? "?"} 条，合规候选 ${out.eligible ?? "?"} 人`;
+        if (out.optimized_plans !== undefined) summary += `，求解方案 ${out.optimized_plans} 个`;
       } else if (s.tool_name === "notify_candidate") {
         summary = `${out.employee_id || ""} 通知已发送（第 ${out.negotiation_id || "?"} 轮）`;
       } else if (s.tool_name === "record_reply") {
@@ -401,7 +439,7 @@
     const blocks = Object.entries(byGap).map(([gapId, options]) => {
       const gap = (caseData.gaps || []).find((g) => String(g.gap_id) === String(gapId));
       const eligible = options.filter((o) =>
-        o.eligibility === "ELIGIBLE" && ["RANKED", "NOTIFIED", "ACCEPTED", "SELECTED"].includes(o.status)
+        o.eligibility === "ELIGIBLE" && !o.score_detail?.relay && ["RANKED", "NOTIFIED", "ACCEPTED", "SELECTED"].includes(o.status)
       );
       const blocked = options.filter((o) => o.eligibility !== "ELIGIBLE");
       const cards = eligible.map((o) => renderCandidate(o, gap)).join("")
@@ -416,34 +454,56 @@
       return `${gap ? `<div class="muted tiny" style="margin-top:6px">缺口：${esc(gap.role_label)} × ${gap.gap_count}</div>` : ""}
         <div class="candidate-list">${cards}</div>${blockedHtml}`;
     }).join("");
-    return `<div class="case-section"><div class="section-title"><h3>候补排序与合规证据</h3><span class="muted">优先联系合规候选，拦截也有据可查</span></div>${blocks}</div>`;
+    return `<div class="case-section"><div class="section-title"><h3>替班方案与合规证据</h3><span class="muted">按方案顺位联系候补</span></div>${blocks}</div>`;
+  }
+
+  function renderRelay(relay) {
+    const plans = (relay.plans || []).map((plan, index) => `
+      <div class="candidate eligible">
+        <div class="cand-name">${index === 0 ? "当前接力方案" : `备选方案 ${index + 1}`}</div>
+        <div class="cand-sub">${plan.status === "OPTIMAL" ? "已证最优" : "已找到可行方案"} · 补位成本 ${money(plan.cost_cents)}</div>
+        ${plan.segments.map((s) => `<div class="cand-reason">${esc(s.start_local)}–${esc(s.end_local)} · ${esc(s.name)}（${esc(s.employee_id)}）</div>`).join("")}
+      </div>`).join("");
+    const gaps = (relay.uncovered || []).map(([start, end]) => `${esc(start)}–${esc(end)}`).join("、");
+    const reason = {
+      UNKNOWN: "求解时限内未找到完整接力方案",
+      SOLVER_ERROR: "求解器暂不可用，待店长协调",
+      UNSUPPORTED_WINDOW: "时段未达到小时粒度或最短连续工时要求",
+    }[relay.status] || "当前规则下无完整接力方案";
+    return `<div class="case-section"><div class="section-title"><h3>小时接力</h3>
+      <span class="muted">${relay.slot_minutes} 分钟一格 · 连续至少 ${relay.minimum_hours} 小时</span></div>
+      <div class="candidate-list">${plans || `<div class="muted tiny">${gaps ? `无人覆盖 ${gaps}` : reason}</div>`}</div></div>`;
   }
 
   function renderCandidate(o, gap) {
     const scores = o.score_detail?.scores || {};
+    const solver = o.score_detail?.solver;
+    const estimate = typeof solver?.net_cost_delta_cents === "number"
+      ? ` · 预计净变化 ${money(solver.net_cost_delta_cents)}` : "";
+    const method = solver ? (solver.method === "cp_sat" ? " · CP-SAT" : " · 规则排序") : "";
     const bars = DIMS.map(([key, label]) => {
       const value = Number(scores[key] || 0);
       return `<div class="score-bar">${label}<div class="track"><i style="width:${Math.min(100, value / 25 * 100)}%"></i></div></div>`;
     }).join("");
     return `<div class="candidate ${o.eligibility === "ELIGIBLE" ? "eligible" : "blocked"}">
       <div class="cand-top">
-        <div><span class="cand-name">${esc(o.name)}</span> <span class="cand-sub">${esc(o.employee_id)} · ${o.employment_type === "PART_TIME" ? "兼职" : "全职"} · 第 ${o.rank_no} 顺位</span></div>
+        <div><span class="cand-name">${esc(o.name)}</span> <span class="cand-sub">${esc(o.employee_id)} · ${o.employment_type === "PART_TIME" ? "兼职" : "全职"} · 第 ${o.rank_no} 顺位${method}</span></div>
         <span class="cand-score">${Number(o.total_score || 0).toFixed(1)}</span>
       </div>
       <div class="cand-reason">${esc(o.reason_text || "")}</div>
-      <div class="cand-reason">边际成本 ${money(o.cost_estimate_cents)}${o.coverage_minutes ? ` · 覆盖 ${o.coverage_minutes}min` : ""}</div>
+      <div class="cand-reason">边际成本 ${money(o.cost_estimate_cents)}${estimate}${o.coverage_minutes ? ` · 覆盖 ${o.coverage_minutes}min` : ""}</div>
       <div class="score-bars">${bars}</div>
     </div>`;
   }
 
-  function renderPending(p) {
+  function renderPending(p, split) {
     const reasons = Object.entries(REASON_LABEL)
       .map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
     return `
       <div class="pending-card">
         <div class="pending-top">
           <div><div class="pending-name">${esc(p.employee_name || p.employee_id)}</div>
-          <div class="muted tiny">候补顺位 #${p.rank_no} · 等待回复</div></div>
+          <div class="muted tiny">${split ? "接力成员" : `候补顺位 #${p.rank_no}`} · 等待回复</div></div>
           <span class="badge amber">已发送通知</span>
         </div>
         <div class="pending-text">“${esc(p.request_text || "")}”</div>
@@ -494,6 +554,7 @@
     (actions.borrow_employees || []).forEach((id) => rows.push(`跨店借调：${id}（从福田中心店支援）`));
     (actions.local_backfill || []).forEach((x) => rows.push(`本地补位：${x.employee_id}（缺口 #${x.gap_id}）`));
     (actions.menu_simplify || []).forEach((x) => rows.push(`供应降级：${x}`));
+    if (actions.manual_review && actions.note) rows.push(actions.note);
     if (!rows.length) rows.push(JSON.stringify(actions));
     const shortage = (plan.shortage || []).map((s) => `${s.role_label} 缺 ${s.missing} 人`).join("，");
     return `
@@ -508,7 +569,7 @@
         ${pending ? `
           <div class="muted tiny">店长审批：${esc(approval.approver_role || "STORE_MANAGER")} · PENDING</div>
           <div class="approval-row">
-            <button class="btn green" data-action="approve" data-approval="${approval.approval_id}">✓ 批准并执行</button>
+            <button class="btn green" data-action="approve" data-approval="${approval.approval_id}">${(plan.loans || []).length ? "✓ 批准并执行" : "✓ 确认人工处理"}</button>
             <button class="btn ghost" data-action="reject" data-approval="${approval.approval_id}">✕ 驳回</button>
           </div>` : `<div class="muted tiny">审批状态：${esc(approval.status || plan.status)} ${approval.decision_comment ? `· ${esc(approval.decision_comment)}` : ""}</div>`}
       </div>`;
@@ -552,8 +613,10 @@
     try {
       const res = await api("/api/events", "POST", { text, employee_id: employee });
       state.data = res.state;
+      state.selectedDate = res.case.business_date;
       render(res.state);
-      toast("事件已受理，智能体已定位缺口并发出候选通知");
+      const { start_local, end_local } = res.case.payload;
+      toast(`已提交 ${res.case.business_date} ${start_local}–${end_local} 请假申请，等待主管审批`);
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -566,7 +629,7 @@
     const c = state.data?.latest_case;
     if (!c) return;
     const reason = $("#decline-reason")?.value || "UNKNOWN";
-    setBusy(true, replyValue === "accept" ? "记录同意并落库排班…" : "记录拒绝，顺延下一位…");
+    setBusy(true, "记录候补回复…");
     try {
       const res = await api(`/api/cases/${c.case_id}/reply`, "POST", {
         option_id: Number(optionId),
@@ -576,7 +639,9 @@
       });
       state.data = res.state;
       render(res.state);
-      toast(replyValue === "accept" ? "排班已更新，变更单已生成" : "已记录拒绝，自动顺延下一位");
+      if (res.case?.change) toast("排班已更新，变更单已生成");
+      else if (res.case?.status === "ESCALATED") toast("已转店长协调");
+      else toast(replyValue === "accept" ? "已记录同意，等待其他接力成员" : "已记录拒绝并更新候补方案");
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -585,8 +650,24 @@
     }
   }
 
+  async function decideLeave(decision) {
+    const caseId = state.data?.latest_case?.case_id;
+    if (!caseId) return;
+    setBusy(true, "记录请假审批…");
+    try {
+      const res = await api(`/api/cases/${caseId}/leave/decide`, "POST", { decision });
+      state.data = res.state;
+      render(res.state);
+      toast(decision === "approve" ? "主管已同意请假" : "主管已拒绝请假");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function decide(approvalId, decision) {
-    setBusy(true, decision === "approve" ? "执行应急预案，更新排班…" : "记录审批结果…");
+    setBusy(true, "记录审批结果…");
     try {
       const res = await api(`/api/approvals/${approvalId}/decide`, "POST", {
         decision,
@@ -594,7 +675,8 @@
       });
       state.data = res.state;
       render(res.state);
-      toast(decision === "approve" ? "预案已批准并执行" : "已驳回预案");
+      toast(decision === "reject" ? "已驳回预案" :
+        res.case?.plan?.status === "EXECUTED" ? "预案已批准并执行" : "已记录审批，等待人工协调");
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -617,7 +699,7 @@
         });
         state.data = res.state;
         render(res.state);
-        toast("已生成午间收银缺口，候选周杰（EMP007）已收到通知");
+        toast("午间请假已提交，请先审批");
         document.querySelector("#agent-workspace")?.scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (err) {
         toast(err.message, true);
@@ -640,7 +722,7 @@
         });
         state.data = res.state;
         render(res.state);
-        toast("已触发；候选清单中可展开查看 EMP003 被周工时上限拦截的证据");
+        toast("请假已提交，同意后可查看候选人的合规校验");
         document.querySelector("#agent-workspace")?.scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (err) {
         toast(err.message, true);
@@ -651,14 +733,19 @@
       return;
     }
     if (!confirm("该演示会重置数据库到初始排班，继续吗？")) return;
-    setBusy(true, preset === "scenario1" ? "运行场景一：首选拒绝 → 顺延…" : "运行场景三：极端缺人转审批…");
+    const demos = {
+      scenario1: ["/api/demo/scenario1", "首选拒绝 → 顺延", "场景一完成：EMP008 拒绝，EMP009 接受"],
+      scenario3: ["/api/demo/extreme", "极端缺人转审批", "已生成跨店借调预案，等待店长审批"],
+      relay: ["/api/demo/relay", "小时接力补位", "已生成接力方案，请逐一确认成员"],
+    };
+    const [path, description, done] = demos[preset];
+    setBusy(true, `运行演示：${description}…`);
     try {
       await api("/api/reset", "POST", {});
-      const path = preset === "scenario1" ? "/api/demo/scenario1" : "/api/demo/extreme";
       const res = await api(path, "POST", {});
       state.data = res.state;
       render(res.state);
-      toast(preset === "scenario1" ? "场景一完成：EMP008 拒绝，EMP009 接受" : "场景三完成：已生成跨店借调预案，等待店长审批");
+      toast(done);
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -683,6 +770,7 @@
     const btn = event.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;
+    if (action === "leave-decision") decideLeave(btn.dataset.decision);
     if (action === "reply") reply(btn.dataset.option, btn.dataset.reply);
     if (action === "approve") decide(btn.dataset.approval, "approve");
     if (action === "reject") decide(btn.dataset.approval, "reject");

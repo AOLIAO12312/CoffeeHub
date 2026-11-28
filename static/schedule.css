@@ -239,3 +239,5 @@
   .schedule-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .schedule-head { flex-direction: column; align-items: flex-start; }
 }
+.matrix-hour { padding-block: 5px; }
+.matrix-hour + .matrix-hour { border-top: 1px solid var(--line, #ddd); }

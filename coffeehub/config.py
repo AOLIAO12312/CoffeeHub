@@ -21,6 +21,10 @@ DEMO_WEEK_START = os.getenv("COFFEEHUB_WEEK_START", "2026-11-23")
 DEMO_BUSINESS_DATE = os.getenv("COFFEEHUB_BUSINESS_DATE", "2026-11-28")
 DEMO_EVENT_TIME = os.getenv("COFFEEHUB_EVENT_TIME", "2026-11-27T13:30:00Z")
 LOCAL_TZ = timezone(timedelta(hours=8))  # 演示统一 Asia/Shanghai（无夏令时）
+PLANNING_SLOT_MINUTES = 60
+MIN_REPLACEMENT_HOURS = int(os.getenv("COFFEEHUB_MIN_REPLACEMENT_HOURS", "1"))
+if MIN_REPLACEMENT_HOURS not in (1, 2):
+    raise ValueError("COFFEEHUB_MIN_REPLACEMENT_HOURS must be 1 or 2")
 
 # DeepSeek / LLM
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()

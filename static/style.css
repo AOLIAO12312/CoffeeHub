@@ -168,6 +168,8 @@ body {
 .req.gap { background: var(--red-soft); color: var(--red); border-color: rgba(178, 71, 60, 0.2); }
 .req.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(176, 126, 34, 0.2); }
 .staff-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.shift-hours { display: grid; gap: 6px; }
+.shift-hour { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: 10px; padding-block: 6px; border-top: 1px solid var(--line, #ddd); }
 .staff {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 4px 8px; border-radius: 9px;

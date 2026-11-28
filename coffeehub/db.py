@@ -24,10 +24,9 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 
 
 def init_db(reset: bool = True) -> None:
-    """建库并载入种子数据；reset=False 时仅在库不存在时初始化。"""
+    """初始化缺失的数据库，并升级已有数据库的覆盖视图。"""
     path = Path(config.DB_PATH)
-    if path.exists() and not reset:
-        return
+    initialize = reset or not path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if reset:
         for suffix in ("", "-wal", "-shm"):
@@ -36,8 +35,13 @@ def init_db(reset: bool = True) -> None:
                 target.unlink()
     db = connect(path)
     try:
-        db.executescript(config.SCHEMA_PATH.read_text(encoding="utf-8"))
-        db.executescript(config.SEED_PATH.read_text(encoding="utf-8"))
+        if initialize:
+            db.executescript(config.SCHEMA_PATH.read_text(encoding="utf-8"))
+        if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            coverage = config.SCHEMA_PATH.with_name("coverage_view.sql").read_text(encoding="utf-8")
+            db.executescript(f"BEGIN IMMEDIATE;\n{coverage}\nPRAGMA user_version = 2;\nCOMMIT;")
+        if initialize:
+            db.executescript(config.SEED_PATH.read_text(encoding="utf-8"))
     finally:
         db.close()
 
