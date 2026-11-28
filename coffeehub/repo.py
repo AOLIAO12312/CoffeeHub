@@ -278,6 +278,77 @@ def dashboard(db) -> dict[str, Any]:
     }
 
 
+def events_overview(db) -> list[dict[str, Any]]:
+    """请假/变动事件列表（左侧列表用），附带待协商、变更单、预案与运行摘要。"""
+    rows = all_rows(db, """
+        SELECT ce.event_id, ce.event_type, ce.channel, ce.raw_text,
+               ce.status AS event_status, ce.occurred_at, ce.correlation_id,
+               ce.employee_id, emp.name AS employee_name, emp.employment_type,
+               lr.leave_id, lr.leave_type, lr.status AS leave_status,
+               lr.start_at AS leave_start_at, lr.end_at AS leave_end_at,
+               rc.case_id, rc.business_date, rc.status AS case_status,
+               rc.strategy, rc.summary, rc.opened_at, rc.closed_at,
+               (SELECT COUNT(*) FROM coverage_gap g WHERE g.case_id = rc.case_id) AS gap_total,
+               (SELECT COUNT(*) FROM coverage_gap g
+                 WHERE g.case_id = rc.case_id AND g.status <> 'FILLED') AS gap_open,
+               (SELECT COUNT(*) FROM candidate_option o
+                  JOIN coverage_gap g ON g.gap_id = o.gap_id
+                 WHERE g.case_id = rc.case_id AND o.eligibility = 'ELIGIBLE') AS eligible_total
+          FROM change_event ce
+          LEFT JOIN employee emp ON emp.employee_id = ce.employee_id
+          LEFT JOIN leave_request lr ON lr.event_id = ce.event_id
+          LEFT JOIN replacement_case rc ON rc.event_id = ce.event_id
+         ORDER BY ce.event_id DESC
+    """)
+    result: list[dict[str, Any]] = []
+    for row in dict_rows(rows):
+        case_id = row.get("case_id")
+        row["pending"] = None
+        row["change"] = None
+        row["plan"] = None
+        row["run"] = None
+        if case_id:
+            pending = one(db, """
+                SELECT n.negotiation_id, n.option_id, o.employee_id, e.name AS employee_name,
+                       o.rank_no, n.sent_at
+                  FROM negotiation n
+                  JOIN candidate_option o ON o.option_id = n.option_id
+                  JOIN employee e ON e.employee_id = o.employee_id
+                 WHERE n.status = 'SENT'
+                   AND o.gap_id IN (SELECT gap_id FROM coverage_gap WHERE case_id = ?)
+                 ORDER BY n.negotiation_id DESC
+                 LIMIT 1
+            """, (case_id,))
+            row["pending"] = dict(pending) if pending else None
+
+            change = one(db, """
+                SELECT change_id, status, title, cost_delta_cents, cost_before_cents,
+                       cost_after_cents, minutes_delta
+                  FROM schedule_change WHERE case_id = ?
+                 ORDER BY change_id DESC LIMIT 1
+            """, (case_id,))
+            row["change"] = dict(change) if change else None
+
+            plan = one(db, """
+                SELECT p.plan_id, p.plan_type, p.severity, p.status, p.cost_estimate_cents,
+                       p.approval_id, a.status AS approval_status
+                  FROM emergency_plan p
+                  LEFT JOIN approval a ON a.approval_id = p.approval_id
+                 WHERE p.case_id = ?
+                 ORDER BY p.plan_id DESC LIMIT 1
+            """, (case_id,))
+            row["plan"] = dict(plan) if plan else None
+
+            run = one(db, """
+                SELECT run_id, status, summary, started_at, finished_at
+                  FROM agent_run WHERE case_id = ?
+                 ORDER BY run_id DESC LIMIT 1
+            """, (case_id,))
+            row["run"] = dict(run) if run else None
+        result.append(row)
+    return result
+
+
 def latest_change_id(db) -> int | None:
     row = one(db, "SELECT MAX(change_id) AS change_id FROM schedule_change"
                   " WHERE status = 'APPLIED'")

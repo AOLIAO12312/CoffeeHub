@@ -386,16 +386,24 @@
   }
 
   function renderCandidates(caseData) {
+    const openGapIds = new Set((caseData.gaps || [])
+      .filter((g) => g.status !== "FILLED")
+      .map((g) => String(g.gap_id)));
+    if (!openGapIds.size) return "";
     const byGap = {};
     (caseData.candidates || []).forEach((o) => {
+      if (!openGapIds.has(String(o.gap_id))) return;
       byGap[o.gap_id] = byGap[o.gap_id] || [];
       byGap[o.gap_id].push(o);
     });
     const blocks = Object.entries(byGap).map(([gapId, options]) => {
       const gap = (caseData.gaps || []).find((g) => String(g.gap_id) === String(gapId));
-      const eligible = options.filter((o) => o.eligibility === "ELIGIBLE");
+      const eligible = options.filter((o) =>
+        o.eligibility === "ELIGIBLE" && ["RANKED", "NOTIFIED", "ACCEPTED", "SELECTED"].includes(o.status)
+      );
       const blocked = options.filter((o) => o.eligibility !== "ELIGIBLE");
-      const cards = eligible.map((o) => renderCandidate(o, gap)).join("");
+      const cards = eligible.map((o) => renderCandidate(o, gap)).join("")
+        || `<div class="muted tiny">当前无新增可用候选</div>`;
       const blockedHtml = blocked.length ? `
         <details class="blocked-box">
           <summary>查看 ${blocked.length} 名被合规拦截的候选（为什么没用 TA）</summary>

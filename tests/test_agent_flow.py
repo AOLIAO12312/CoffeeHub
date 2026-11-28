@@ -100,3 +100,39 @@ def test_no_gap_leave_is_still_recorded():
     finally:
         conn.close()
 
+
+def test_two_simultaneous_leaves_do_not_double_book_candidate():
+    """两次请假同时存在时，不能把同一候选人同时通知给两个事件；先接受的先落地，后一个自动顺延/补齐。"""
+    _reset()
+    first = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP002")
+    second = agent.start_leave_event("店长，我周六早班能请个假吗？", "EMP004")
+    assert first["pending"]["employee_id"] != second["pending"]["employee_id"]
+    assert first["pending"]["employee_name"] == "孙丽"
+    assert second["pending"]["employee_name"] == "吴强"
+
+    first_pending = first["pending"]
+    first = agent.reply_to_candidate(first["case_id"], first_pending["option_id"], "accept")
+    assert first["status"] == "RESOLVED"
+
+    # 重新读取第二个案件：第一个事件补位后，第二个事件的兼职缺口应自动视为已覆盖
+    second = _case(second["case_id"])
+    assert second["status"] in {"PARTIALLY_FILLED", "NEGOTIATING"}
+    assert second["pending"] is not None
+    assert second["pending"]["employee_name"] == "吴强"
+    assert any(g["role_label"] == "兼职伙伴" and g["status"] == "FILLED" for g in second["gaps"])
+
+    pending = second["pending"]
+    second = agent.reply_to_candidate(second["case_id"], pending["option_id"], "accept")
+    assert second["status"] == "RESOLVED"
+    assert all(g["status"] == "FILLED" for g in second["gaps"])
+
+
+def _case(case_id: int):
+    """测试辅助：读取案件详情。"""
+    conn = db.connect()
+    try:
+        return repo.case_detail(conn, case_id)
+    finally:
+        conn.close()
+
+

@@ -4,6 +4,9 @@
 **事件触发 → 缺口识别 → 多约束候选筛选 → 模拟协商 → 排班变更单 / 极端缺人兜底审批**。
 
 - Web UI：FastAPI + Jinja2 + 原生 JS，单页排班指挥台；**点击「本周人力概览」任意一天可切换当天班次看板**
+- 周排班总览：`/schedule` 提供「班次视角」整周矩阵与「员工视角」个人周表，可一屏查看整周排班
+- 请假事件中心：`/events` 提供事件列表、筛选、详情与处理；点击事件即可查看缺口、协商、变更单、应急预案和智能体轨迹，并直接模拟员工回复或店长审批
+- 并发请假协调：同一候选人不会被多个请假事件重复占用；先接受的事件优先落库，其他事件自动重新评估缺口、让位并顺延下一位候选，不会出现“待回复但点不动”的僵死状态
 - 智能体：DeepSeek API（OpenAI 兼容）负责自然语言解析与变更解释
 - 工具层：Python 确定性代码校验技能、证书、排班冲突、周/日工时、休息间隔、成本
 - 数据层：SQLite（28 表 + 6 视图，含审计、规则评估、Agent 轨迹）
@@ -42,6 +45,17 @@ Linux/macOS 使用 `source .venv/bin/activate` 或 `.venv/bin/python`。
 | ④ 中午收银请假 | 点击「演示：中午收银请假」 | EMP010 郑爽周六中午（MIDDAY 11:00-15:00）请假，午间收银最低配置从 1 降到 0；候选 EMP007 周杰补位，验证“非早高峰班次”的缺口识别 |
 
 ![EMP010 中午请假](docs/screenshots/emp010-midday-gap.png)
+
+周排班总览（`http://127.0.0.1:8000/schedule`）：
+
+![整周班次视角](docs/screenshots/week-schedule.png)
+![周排班员工视角](docs/screenshots/employee-schedule.png)
+
+请假事件中心（`http://127.0.0.1:8000/events`）：
+
+![请假事件详情](docs/screenshots/event-detail-pending.png)
+![事件处理结果](docs/screenshots/event-detail-resolved.png)
+![并发请假协调](docs/screenshots/events-concurrent.png)
 
 手动流程：
 
@@ -93,7 +107,9 @@ CoffeeHub/
 │   ├── api.py                   # FastAPI 路由
 │   └── sql/                     # schema.sql + seed.sql
 ├── templates/index.html
-├── static/                      # app.js / style.css / favicon
+├── templates/schedule.html      # 周排班总览
+├── templates/events.html        # 请假事件中心
+├── static/                      # app.js / style.css / schedule.js / schedule.css / events.js / events.css / favicon
 ├── tests/
 │   ├── test_agent_flow.py       # 无浏览器回归测试
 │   └── ui_smoke.py              # Playwright 页面冒烟测试（可选）
@@ -104,6 +120,10 @@ CoffeeHub/
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/` | 排班指挥台 |
+| GET | `/schedule` | 周排班总览（班次视角 / 员工视角） |
+| GET | `/events` | 请假事件中心（列表 + 详情 + 处理） |
+| GET | `/api/events` | 事件列表（含案件/缺口/待回复/审批摘要） |
 | GET | `/api/state` | 看板 + 最近案件 + LLM 状态 |
 | GET | `/api/cases/{id}` | 案件详情（候选、协商、变更、预案） |
 | POST | `/api/events` | 触发请假事件（LLM 解析 + 全流程） |
@@ -129,6 +149,34 @@ LLM_TIMEOUT_SECONDS=40
 - 调用失败 / 未配置 Key 时自动使用规则解析兜底，并在页面标注“规则兜底解析”。
 - 请求直连 `api.deepseek.com`；如网络环境需要代理，可设置 `HTTPS_PROXY` 环境变量。
 - 解析结果会写入 `change_event.payload_json`，包含来源、模型、耗时、置信度，便于审计。
+
+## 实时查看数据库
+
+数据库文件：`data/demo.db`（SQLite，WAL 模式，支持读写并发）。
+
+### 方式一：内置实时查看脚本
+
+```bash
+# 每 2 秒刷新：案件、缺口、周成本、最近审计、最近 Agent 步骤
+.venv\Scripts\python.exe tools\watch_db.py
+
+# 只刷新一次
+.venv\Scripts\python.exe tools\watch_db.py --once
+
+# 盯某张表（最近 20 行）
+.venv\Scripts\python.exe tools\watch_db.py --table audit_log
+.venv\Scripts\python.exe tools\watch_db.py --table agent_step
+```
+
+该脚本以**只读模式**连接数据库，不会影响 Web 服务写入；在页面触发请假、答复、审批时，脚本会自动刷新显示变化。
+
+### 方式二：GUI 工具
+
+- **VS Code**：安装 SQLite 扩展（如 SQLite Viewer），打开 `data/demo.db`；
+- **DB Browser for SQLite / DBeaver**：打开 `data/demo.db`，用刷新按钮重新读取；
+- 推荐直接查看这些表：`replacement_case`、`coverage_gap`、`candidate_option`、`negotiation`、`schedule_change`、`audit_log`、`agent_step`。
+
+> 服务运行时数据库处于 WAL 模式，GUI 工具可以同时读取；不要用 GUI 开启写事务，以免与 Web 写入互相阻塞。
 
 ## 测试
 

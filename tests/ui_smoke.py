@@ -86,6 +86,26 @@ def main() -> int:
         print("EMP010 midday gap OK, pending:", pending_name)
         page.screenshot(path="ui-smoke-emp010.png", full_page=True)
 
+        # 周排班总览：班次视角 / 员工视角
+        page.goto(f"{BASE}/schedule", wait_until="networkidle")
+        assert page.locator("#shift-view .week-matrix tbody tr").count() == 4
+        page.locator('[data-view="employee"]').click()
+        page.wait_for_timeout(400)
+        assert page.locator("#employee-view tbody tr").count() == 10
+        assert page.locator("#employee-view .emp-shift").count() > 30
+        print("week schedule page OK, employee rows:", page.locator("#employee-view tbody tr").count())
+        page.screenshot(path="ui-smoke-week.png", full_page=True)
+
+        # 请假事件中心：列表 → 详情 → 模拟员工同意
+        page.goto(f"{BASE}/events", wait_until="networkidle")
+        assert page.locator(".event-item").count() >= 1
+        page.locator(".event-item").first.click()
+        page.wait_for_selector(".detail-pending", timeout=15_000)
+        page.locator('[data-action="reply"][data-reply="accept"]').click()
+        page.wait_for_selector(".detail-change", timeout=30_000)
+        print("events page reply OK:", page.locator(".detail-title").inner_text())
+        page.screenshot(path="ui-smoke-events.png", full_page=True)
+
         browser.close()
 
     if errors:
